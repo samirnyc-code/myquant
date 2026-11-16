@@ -100,6 +100,43 @@ def build_steps(date):
     return steps, fired
 
 
+def daily_trades_breakdown(date):
+    """Per-trade and per-setup lines for TODAY only — the grand-total KPI tiles hide
+    which setups actually did the work, so the daily Telegram report spells it out.
+    Returns (trade_lines, setup_lines); both [] if no trades today or log unreadable."""
+    try:
+        import options_trade_log as tlog
+        df = tlog.load()
+        if not len(df):
+            return [], []
+        entry_day = df.entry_dt.astype(str).str.slice(0, 10).str.replace("-", "")
+        today = df[entry_day == date].copy()
+        if not today.empty:
+            today = today.sort_values("entry_dt")
+        if today.empty:
+            return [], []
+        trade_lines = []
+        for _, t in today.iterrows():
+            open_trade = t.exit_dt is None or (isinstance(t.exit_dt, float) and t.exit_dt != t.exit_dt)
+            pnl_str = "OPEN" if open_trade else f"{float(t.pnl):+.0f}"
+            reason = "" if open_trade or not t.close_reason else f" ({t.close_reason})"
+            grade = f" grade {t.grade}" if t.grade else ""
+            trade_lines.append(f"{t.strategy_id} · credit {float(t.credit):.2f} · "
+                                f"pnl {pnl_str}{grade}{reason}")
+        closed = today[today.exit_dt.notna()]
+        setup_lines = []
+        if len(closed):
+            g = closed.groupby("strategy_id")
+            for setup, rows in g:
+                pnl = rows.pnl.astype(float)
+                wins = int((pnl > 0).sum())
+                setup_lines.append(f"{setup}: {len(rows)} trades, {wins}/{len(rows)} win, "
+                                    f"pnl {pnl.sum():+.0f}")
+        return trade_lines, setup_lines
+    except Exception as e:
+        return [f"(breakdown unavailable: {type(e).__name__})"], []
+
+
 def kpis():
     """Reuse the dashboard's own KPI tiles so the numbers match exactly."""
     try:
@@ -200,6 +237,22 @@ def main():
         print("email:", "sent" if sent else "skipped (no scratchpad/email_cfg.json yet)")
     except Exception as e:
         print(f"notify failed (non-fatal): {e}")
+
+    # daily options-sim results via Telegram (2026-11-16: email needs Gmail 2FA the
+    # user doesn't want to turn on — Telegram is already wired up and live, so this
+    # is the actual daily-results channel, not email).
+    try:
+        from notify_telegram import send as tg_send
+        tile_lines = "\n".join(f"{lbl}: {val}" for lbl, val, _cls in tiles[:8])
+        trade_lines, setup_lines = daily_trades_breakdown(date)
+        setup_block = ("\n\nBy setup:\n" + "\n".join(setup_lines)) if setup_lines else ""
+        trades_block = ("\n\nTrades today:\n" + "\n".join(trade_lines)) if trade_lines else \
+            "\n\nTrades today: none"
+        tg_text = f"{title}\n{summary}\n\n{tile_lines}{setup_block}{trades_block}"
+        tg_ok = tg_send(tg_text, level=("warn" if n_bad else "ok"))
+        print("telegram:", "sent" if tg_ok else "skipped (not configured)")
+    except Exception as e:
+        print(f"telegram notify failed (non-fatal): {e}")
     # Exit 0 whenever the REPORT itself succeeded. This used to return 1 when the desk had
     # red steps, which made Task Scheduler record a "failed task" for a script that ran
     # perfectly - indistinguishable from a real crash, and it masked genuine failures in
