@@ -100,41 +100,25 @@ def build_steps(date):
     return steps, fired
 
 
-def daily_trades_breakdown(date):
-    """Per-trade and per-setup lines for TODAY only — the grand-total KPI tiles hide
-    which setups actually did the work, so the daily Telegram report spells it out.
-    Returns (trade_lines, setup_lines); both [] if no trades today or log unreadable."""
+def canonical_daily_pnl(date):
+    """The SAME per-day number the dashboard's calendar/analytics tiles show — bucketed
+    by exit date for closed trades (entry date + unrealized for still-open), exactly per
+    options_dashboard.analytics_payload(). Returns (pnl_or_None, n_trades)."""
     try:
+        import pandas as pd
+        import options_dashboard as dash
         import options_trade_log as tlog
-        df = tlog.load()
-        if not len(df):
-            return [], []
-        entry_day = df.entry_dt.astype(str).str.slice(0, 10).str.replace("-", "")
-        today = df[entry_day == date].copy()
-        if not today.empty:
-            today = today.sort_values("entry_dt")
-        if today.empty:
-            return [], []
-        trade_lines = []
-        for _, t in today.iterrows():
-            open_trade = t.exit_dt is None or (isinstance(t.exit_dt, float) and t.exit_dt != t.exit_dt)
-            pnl_str = "OPEN" if open_trade else f"{float(t.pnl):+.0f}"
-            reason = "" if open_trade or not t.close_reason else f" ({t.close_reason})"
-            grade = f" grade {t.grade}" if t.grade else ""
-            trade_lines.append(f"{t.strategy_id} · credit {float(t.credit):.2f} · "
-                                f"pnl {pnl_str}{grade}{reason}")
-        closed = today[today.exit_dt.notna()]
-        setup_lines = []
-        if len(closed):
-            g = closed.groupby("strategy_id")
-            for setup, rows in g:
-                pnl = rows.pnl.astype(float)
-                wins = int((pnl > 0).sum())
-                setup_lines.append(f"{setup}: {len(rows)} trades, {wins}/{len(rows)} win, "
-                                    f"pnl {pnl.sum():+.0f}")
-        return trade_lines, setup_lines
-    except Exception as e:
-        return [f"(breakdown unavailable: {type(e).__name__})"], []
+        trades = dash._shown(tlog.load())
+        marks = pd.read_csv(SIM / "marks.csv") if (SIM / "marks.csv").exists() else pd.DataFrame()
+        marks_last = marks.groupby("trade_id").last() if len(marks) else None
+        rows = dash.analytics_payload(trades, marks_last)
+        iso = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+        today_rows = [r for r in rows if r["date"] == iso and r["pnl"] is not None]
+        if not today_rows:
+            return None, 0
+        return sum(r["pnl"] for r in today_rows), len(today_rows)
+    except Exception:
+        return None, 0
 
 
 def kpis():
@@ -238,18 +222,15 @@ def main():
     except Exception as e:
         print(f"notify failed (non-fatal): {e}")
 
-    # daily options-sim results via Telegram (2026-11-16: email needs Gmail 2FA the
-    # user doesn't want to turn on — Telegram is already wired up and live, so this
-    # is the actual daily-results channel, not email).
+    # daily options-sim result via Telegram — just the one number that lands in the
+    # calendar (2026-11-16: user wants the daily total only, nothing else).
     try:
         from notify_telegram import send as tg_send
-        tile_lines = "\n".join(f"{lbl}: {val}" for lbl, val, _cls in tiles[:8])
-        trade_lines, setup_lines = daily_trades_breakdown(date)
-        setup_block = ("\n\nBy setup:\n" + "\n".join(setup_lines)) if setup_lines else ""
-        trades_block = ("\n\nTrades today:\n" + "\n".join(trade_lines)) if trade_lines else \
-            "\n\nTrades today: none"
-        tg_text = f"{title}\n{summary}\n\n{tile_lines}{setup_block}{trades_block}"
-        tg_ok = tg_send(tg_text, level=("warn" if n_bad else "ok"))
+        pnl, n = canonical_daily_pnl(date)
+        iso = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+        pnl_str = "no trades" if pnl is None else f"{'+' if pnl >= 0 else '−'}${abs(pnl):,.0f} ({n} trades)"
+        tg_ok = tg_send(f"Options sim {iso}: {pnl_str}",
+                        level=("ok" if (pnl or 0) >= 0 else "warn"))
         print("telegram:", "sent" if tg_ok else "skipped (not configured)")
     except Exception as e:
         print(f"telegram notify failed (non-fatal): {e}")
