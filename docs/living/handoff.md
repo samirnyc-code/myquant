@@ -1,6 +1,73 @@
 # Handoff — Current State
 **Status:** Living — update every session  
 
+**Last Updated:** 2026-12-05 — **Edge GEX Lab (third-party open-source repo,
+github.com/simonro/Edge-GEX-Lab, NOT our internal `/gexlab` Mission Control artifact)
+cloned + running live on this Mac; NT8 GEX-overlay indicator scoped, nothing coded yet.**
+
+Cloned to `~/code/Edge-GEX-Lab` (separate from this repo, own git history, do not merge).
+Built (venv + `pip install -r requirements.txt`, `cd web && npm ci && npm run build`) and
+confirmed running at `127.0.0.1:8240` first in demo mode (`GEXLAB_DEMO=1`, synthetic
+fixtures, no keys), then switched to live: `.env` now holds a Schwab developer app
+(`SCHWAB_APP_KEY`/`SECRET`, Market Data Production product, approved) plus free Alpaca
+paper-trading keys (`APCA_API_KEY_ID`/`SECRET_KEY`) — Alpaca turned out to be required for
+**every** ticker (spot/volume baseline), Schwab only adds real-time SPX/NDX chain quotes on
+top; an earlier claim that Schwab alone would cover SPX was wrong and corrected. Schwab's
+one-time browser sign-in (Data sources → Open Schwab sign-in → paste the failed-redirect
+URL back in) was still in progress when this session ended — confirm it completed before
+trusting any SPX/NDX number out of this instance.
+
+**What the app computes** (for whoever picks this up without re-reading the source):
+per-contract `GEX = sign × BSM-gamma(r=q=0) × OI × 100 × spot² × 0.01`, calls positive/puts
+negative (dealer long-calls/short-puts is a stated assumption, not verified positioning); OI
+from OCC, one session stale; IV back-solved from NBBO mid. Has an explicit coverage/quality
+gate that refuses a reading rather than show one built on too-thin OI/IV.
+
+**Expected-move formula comparison** (user asked to reconcile 3 methods — this is now
+resolved, record it so it isn't re-litigated): `vix252` (`prior_close×VIX/100×√(1/252)`,
+trading-day annualization, matches GexLog's own published EM and is the one used in the
+IC-condor backtests) and `vix365` (`×√(1/365)`, calendar-day, ThetaData's convention) are
+the same mechanism with a different annualization constant and tie in backtest (−$25k vs
+−$26k). Edge-GEX-Lab's "typical day" is a **third, structurally different** thing — simple
+mean true range over the last 14 completed sessions (realized vol, not implied), used there
+to scale |net GEX| into a magnitude, not drawn as a standalone price band. Not directly
+comparable to the other two without deciding to repurpose it as `prior_close ± 1×ATR%`.
+
+**MenthorQ (MQ) — re-checked per user request, nothing new to pull in.** Already fully
+reverse-engineered (`docs/research_notes/0009_menthorq_gamma_mc.md`, `mq_api.py`), already
+tested against the Brooks method (mostly NO tradeable repulsion, S75Q), already purged from
+the live system by prior user mandate. Sub lapsed 2026-08-02; no working login. One MQ
+feature was never ported — Swing Levels (`gateway.menthorq.io/.../swing-levels`,
+`trigger`/`band` pair, `trigger` semantics never confirmed) — flagged, not recommended,
+since the gamma-level test already came back null.
+
+**NT8 indicator plan (user decision, nothing built):** a **new standalone indicator**, not
+an extension of `SessionSRLevelsV10.cs` — user wants full per-level customization (label,
+zone width, color, line style, opacity, on/off) which would fight V10's existing structure.
+Reuses V10's already-proven mechanism (file-drop JSON → NinjaScript timer reads + redraws,
+same idiom as its VIX-CSV/gexlog-brief handling) rather than inventing a new transport.
+Scope requested: all gamma-flip lines (not just the primary), regime flag + coverage score +
+vol-drift as a `Draw.TextFixed` box (not price lines), a full net-GEX-by-strike profile
+(bar-per-strike, length ∝ GEX — **`WyckoffVPLevels.cs` already does the closest existing
+thing**, draws VPOC/VA-band/HVN/LVN from `scripts/volume_profile.py` output on the same
+file-read pattern; worth opening directly before deciding the GEX profile needs new drawing
+code), and toolbar on/off buttons (V10 already has a "PRICE toggle button" precedent, S132).
+Per-level customization should use repeating `[Display(...)]` property groups, one group per
+level-type, same idiom V10 uses for its "01C Expected Move (settings)" group.
+
+**Also decided:** once the indicator exists, share it with the Edge-GEX-Lab author via the
+repo's own GitHub Discussions (`CONTRIBUTING.md` names this as the contact channel) — not a
+PR into his repo (wrong language/runtime, and `CONTRIBUTING.md`'s own philosophy is
+local-first/no-new-network-surface-without-discussion). Open question still unresolved:
+post after building it, or post now to gauge his interest first — leaning toward asking
+first, not done yet.
+
+**Next session, in order:** (1) confirm the Schwab sign-in actually completed and SPX/NDX
+are pulling live, not falling back to Alpaca/Cboe; (2) only then start the NT8 indicator —
+user's own explicit gate, do not start coding before Schwab is confirmed working.
+
+---
+
 **Last Updated:** 2026-11-11 — **NT8 ES 2000t ETH chart cursor-lag + PC fan/memory
 investigation — diagnosis only, no code changed this session.**
 
@@ -4268,6 +4335,7 @@ any item, drop "WIP <A/B>" in its row so the other chat leaves it alone.
 | 26 | **NT8 `SuperZones` S/R zone drawing tool** | 🟡 PENDING USER F5 (2026-10-27) | Draw/relabel/reload confirmed working (full rewrite onto `StartAnchor`/`EndAnchor`, no custom serialized build-state — that pattern broke it 3x earlier, do not reintroduce it). `SuperZoneStats` touch/volume indicator REMOVED entirely 2026-10-27 (user: "it simply doesn't work") — do not resume that feature without being asked. NEW 2026-10-27: `Extent` property (ThisSessionOnly/NumberOfSessions/Infinite) replacing `IsOpen`, deployed but not yet F5-verified. Read the 2026-10-27 and 2026-10-25 top-of-file blocks before touching this file again. |
 | 25 | **PATsProfile.cs — VP/TPO indicator rewrite (developing VA, VWAP, historical sessions, toolbar buttons)** | 🟡 PENDING USER F5 (this chat, 2026-10-20) | Removed TPO entirely (VP-only now). Built: tick-accurate live VP via `OnMarketData`; developing (per-bar) VA staircase for today + N historical sessions (`DevHistSessions`, archived per-session in `devHistBySession`); prior-session VA projection generalized to every shown session (was today-only); RTH-anchored IB generalized to every shown session too; session VWAP+SD bands (built then set `ShowVWAP=false` by default — user is using Lizard Trader's VWAP instead, code left dormant); 4 chart-toolbar buttons via `chartWindow.MainMenu.Add()` (VP=master kill, VA=toggles PRIOR/historical sessions' band+stepline specifically — NOT today's own, Stair=stairstep vs flat-current-level toggle, Hist=`DevHistSessions` 0⇄last-value, Lbl=`ShowLabels`); native `Stroke`-typed `DevVaStroke`/`DevPocStroke` properties (color+width+dash+opacity in one NT8 dialog control, pattern from `nt8/vendor/ntlambda/.../NTLAnchoredVwap.cs`) for the developing VA/POC lines. Also fixed a real off-by-one (archived historical sessions were one bar short of their own close) and a VWAP NaN-gate bug (one bad point could kill a whole session's VWAP line). Persisted `nt8/vendor/ab/MyABToolbarButtons.cs` (was only on the NT8 machine — hard-rule violation, fixed). **Nothing in this row has been F5-verified by me.** Full narrative in the block(s) at/near the top of this file dated 2026-10-20. |
 | 24 | **NT8 order-flow build: Bid/Ask Delta+Split, CVD live divergence, SessionSRLevelsV10 POC/VA, L1 recorder restart** | 🟡 PENDING USER F5 (S143 2026-10-18); VP log backfilled (S145 2026-10-18); **bid/ask + CVD plots backfilled (S146 2026-10-19)** | User is compiling live now as ETH opens. Watch for: `DrawOnPricePanel` actually routing CVD divergence lines to the price panel (unverified mechanism); label overlap if divergences cluster (no de-collision yet); `ReversalTicks` default (8t/2pt) likely too sensitive for the usual 16t/4pt Flex Renko box — raise it there; V9.cs must stay deployed alongside V10.cs (shared `LevelLineStyle` enum). S145: `data/vp_levels/session_vp_live_log.csv` backfilled 21 real days via `scripts/backfill_vp_log.py`. **S146: `BidAskVolumeRatio.cs`/`BidAskVolumeDelta.cs`/`BidAskVolumeSplit.cs`/`CumulativeDelta.cs` all now fall back to `data/bid_ask/bid_ask_vol_buckets.csv` (new `scripts/backfill_bid_ask_log.py`, 1-sec buckets off the L1 tape's `Aggr` tag) for any bar with no live tick data — reloading no longer loses the plot. Also fixed a real LightGray-on-dark-background invisible-bar bug in Delta/Split's down-color defaults (→ Firebrick). CVD Oscillator's "turn off labels, keep lines" ask already existed (`ShowLabels` property) — nothing built, just pointed at it. S146 later (2026-10-20, separate chat): fixed write-race/TOCTOU CSV corruption (atomic write + cross-process lock, see block below) AND separately a one-shot-load bug — all 4 indicators only ever read the bucket file once at `State.DataLoaded`, so the cursor ran out and flatlined forever regardless of later backfill refreshes; now re-checked every bar (throttled 30s) with a timestamp-based cursor reseek. Compiled+deployed+byte-verified, committed `c47ac9a`.** User still needs to F5. See S143 + S145 + S146 blocks. |
+| 27 | **Edge GEX Lab → new NT8 GEX-overlay indicator** | 🔜 PLANNING (2026-12-05) — not started | Third-party app (`github.com/simonro/Edge-GEX-Lab`, cloned to `~/code/Edge-GEX-Lab`, separate repo) running live on this Mac with Schwab+Alpaca keys; Schwab sign-in was still unconfirmed when this session ended — **confirm that first**. Then build a NEW standalone NT8 indicator (not an extension of `SessionSRLevelsV10.cs`) reusing its file-drop-JSON mechanism: all gamma-flip lines, regime/coverage/vol-drift as a text box, full net-GEX-by-strike profile (`WyckoffVPLevels.cs` is the closest existing precedent, look there first), toolbar on/off buttons, per-level `[Display(...)]` customization groups. Full detail in the 2026-12-05 top-of-file block. |
 | 1 | 0DTE live desk (paper) | 🟢 RUNNING | trades daily; just watch the book |
 | 2 | ThetaData fill-validation | ✅ DONE (S113) | validated; report built; nothing pending |
 | 3 | **Stress-test SANDBOX + July-2026 TD-only model** | 🔜 NEXT (primary) | build sandbox per S113 spec; exit-rule slider incl. zone-anchored |
