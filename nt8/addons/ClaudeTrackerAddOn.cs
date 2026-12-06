@@ -380,6 +380,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         // in that incident — explicitly noted as safe — just bundled into a full revert).
         private const int EntryMergeWindowMs = 1500;
         private const int ScreenshotDelayMs = 100;
+        // 2026-12-06: screenshots were lossless full-res PNG (100-200KB each), uploaded
+        // through a metered Vercel Function with no edge cache on serve either — the real
+        // long-run exposure behind the 2026-11-16 Vercel fair-use block (acute cause was a
+        // separate retry-storm bug, already fixed server-side). JPEG at this quality is
+        // visually indistinguishable for chart review (flat-color background/gridlines/
+        // candles, not photographic noise) and typically 5-10x smaller than the old PNGs;
+        // the scale factor trims further without making price labels illegible. Tune down
+        // ScreenshotJpegQuality first if files are still too big before touching scale.
+        private const int ScreenshotJpegQuality = 85;     // 1-100, JpegBitmapEncoder
+        private const double ScreenshotScale = 0.75;      // 1.0 = capture resolution, no resize
         // Appended to every TradeID this instance generates. Running this AddOn alongside
         // ClaudeTrackerV2.cs on the SAME account means both independently generate a TradeID
         // for the SAME real fill from the same {instrument,entry-second,direction,counter}
@@ -1629,6 +1639,27 @@ if (name.StartsWith("TARGET"))
 
         #region Screenshot
 
+        // Shared by both capture call sites (tagged-chart path and the live-scan fallback) —
+        // was duplicated PngBitmapEncoder boilerplate in each; factored out when switching to
+        // JPEG+downscale (2026-12-06) so the two paths can't drift out of sync on encoding.
+        private void SaveScreenshot(RenderTargetBitmap sc, string tradePath, string masterPath)
+        {
+            BitmapSource toEncode = sc;
+            if (ScreenshotScale < 1.0)
+            {
+                var transform = new System.Windows.Media.ScaleTransform(ScreenshotScale, ScreenshotScale);
+                toEncode = new TransformedBitmap(sc, transform);
+            }
+
+            JpegBitmapEncoder e1 = new JpegBitmapEncoder { QualityLevel = ScreenshotJpegQuality };
+            e1.Frames.Add(BitmapFrame.Create(toEncode));
+            using (Stream s = File.Create(tradePath)) e1.Save(s);
+
+            JpegBitmapEncoder e2 = new JpegBitmapEncoder { QualityLevel = ScreenshotJpegQuality };
+            e2.Frames.Add(BitmapFrame.Create(toEncode));
+            using (Stream s = File.Create(masterPath)) e2.Save(s);
+        }
+
         // Native window P/Invoke — see header comment. Application.Current.Windows is empty
         // (confirmed live, 2026-10-23, commit eaf8d47c's diagnostic dump: count=0 on every
         // single miss) because NT8 chart windows run on their own dedicated UI thread and WPF
@@ -1806,13 +1837,7 @@ if (name.StartsWith("TARGET"))
 
                     if (sc == null) { Log("[ClaudeTrackerAddOn] Screenshot: null capture (" + sourceTag + ")", LogLevel.Warning); return; }
 
-                    PngBitmapEncoder e1 = new PngBitmapEncoder();
-                    e1.Frames.Add(BitmapFrame.Create(sc));
-                    using (Stream s = File.Create(tradePath)) e1.Save(s);
-
-                    PngBitmapEncoder e2 = new PngBitmapEncoder();
-                    e2.Frames.Add(BitmapFrame.Create(sc));
-                    using (Stream s = File.Create(masterPath)) e2.Save(s);
+                    SaveScreenshot(sc, tradePath, masterPath);
 
                     DebugPrint("Screenshot saved (" + sourceTag + "): " + fileName);
                 }
@@ -1879,7 +1904,9 @@ if (name.StartsWith("TARGET"))
             if (instrument == null) return;
             try
             {
-                string fileName   = TradeFileStem(tradeId, tradeTime) + "_" + label + ".png";
+                // .jpg, not .png, since 2026-12-06 (SaveScreenshot now JPEG-encodes) — journal_uploader.py's
+                // discover_trades() glob and post_image()'s mime-type-by-extension were updated to match.
+                string fileName   = TradeFileStem(tradeId, tradeTime) + "_" + label + ".jpg";
                 string tradeDir   = EnsureTradeFolder(tradeId, tradeTime);
                 string masterDir  = EnsureMasterScreenshotsFolder(tradeTime);
                 string tradePath  = Path.Combine(tradeDir, fileName);
@@ -1988,13 +2015,7 @@ if (name.StartsWith("TARGET"))
                                 RenderTargetBitmap sc = targetChart.GetScreenshot(ShareScreenshotType.Chart);
                                 if (sc == null) { Log("[ClaudeTrackerAddOn] Screenshot: null capture", LogLevel.Warning); return; }
 
-                                PngBitmapEncoder e1 = new PngBitmapEncoder();
-                                e1.Frames.Add(BitmapFrame.Create(sc));
-                                using (Stream s = File.Create(tradePath)) e1.Save(s);
-
-                                PngBitmapEncoder e2 = new PngBitmapEncoder();
-                                e2.Frames.Add(BitmapFrame.Create(sc));
-                                using (Stream s = File.Create(masterPath)) e2.Save(s);
+                                SaveScreenshot(sc, tradePath, masterPath);
 
                                 DebugPrint("Screenshot saved: " + fileName);
                             }
@@ -2017,7 +2038,7 @@ if (name.StartsWith("TARGET"))
         //                                      03-26_Thu_T1_LONG_0935_TradeSummary.csv
         //                                      03-26_Thu_T1_LONG_0935_Events.csv
         //                                      03-26_Thu_T1_LONG_0935_EntryStudy.csv
-        //                                      03-26_Thu_T1_LONG_0935_ENTRY.png
+        //                                      03-26_Thu_T1_LONG_0935_ENTRY.jpg
 
       private string MonthRoot(DateTime time)
 {
