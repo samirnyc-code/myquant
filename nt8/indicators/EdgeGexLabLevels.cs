@@ -106,6 +106,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 			int i = json.IndexOf(marker, StringComparison.Ordinal);
 			if (i < 0) return null;
 			i += marker.Length;
+			while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
 			int j = i;
 			while (j < json.Length && (char.IsDigit(json[j]) || json[j] == '-' || json[j] == '.' || json[j] == '+' || json[j] == 'e' || json[j] == 'E')) j++;
 			double v;
