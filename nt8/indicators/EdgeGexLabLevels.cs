@@ -1,7 +1,8 @@
 // EdgeGexLabLevels.cs — draws Flip / Call Wall / Put Support from Edge GEX Lab
 // (github.com/simonro/Edge-GEX-Lab, local-only http://127.0.0.1:8240, NOT gexlog — a
 // separate third-party app, see docs/living/handoff.md control-board row #27) as
-// independently configurable zones on the ES chart.
+// independently configurable zones on the ES chart, plus a VP-style net-GEX-by-strike
+// profile histogram.
 //
 // Data bridge: scripts/gexlab_edge_export.py polls Edge GEX Lab's /api/map endpoint and
 // writes data/gexlab_edge/levels_{TICKER}.json (default SPX — ES and SPX trade in the
@@ -10,15 +11,28 @@
 // idiom as WyckoffVPLevels.cs) and re-renders when it changes; it never calls the network
 // itself. The exporter must be running (one-shot or --loop) for the file to stay current.
 //
-// Each of the 3 levels (Flip = nearest zero-gamma crossing, Call Wall, Put Support = put
-// wall) is independently configurable: on/off, zone width in price points, label, color,
-// opacity — same per-level [Display(...)] property-group idiom SessionSRLevelsV10 uses
-// for its per-level styling (see its "14 Custom 1" group).
+// Each of the 3 zone levels (Flip = nearest zero-gamma crossing, Call Wall, Put Support =
+// put wall) is independently configurable: on/off, zone width in price points, label,
+// color, opacity — same per-level [Display(...)] property-group idiom SessionSRLevelsV10
+// uses for its per-level styling (see its "14 Custom 1" group). Zones start at the open of
+// the chart's CURRENT trading day (tracked via SessionIterator off the primary Bars, same
+// "first bar of this chart's ETH session" idiom as V10's _primaryDayOpenBar — see its
+// comment on Bars.TradingHours being the 23h Globex/ETH template), not the whole visible
+// chart width, so old sessions aren't tinted by today's levels.
 //
-// SCOPE (first cut, per explicit user ask): just these 3 levels as filled zones. NOT yet
-// built: all gamma-flip lines (only the nearest is in the export today), regime/coverage/
-// vol-drift text box, full net-GEX-by-strike profile, toolbar on/off buttons — all still
-// planned per the control-board row.
+// Labels are drawn separately from the zone fill: right-aligned near the panel edge, full
+// opacity regardless of the zone's own (usually low) fill opacity, de-collided top-to-
+// bottom with a leader line back to the zone when pushed — same idiom as
+// WyckoffVPLevels.cs's DrawLabels (chart-label-no-overlap is a hard rule here).
+//
+// GEX profile: a VP-style histogram anchored at the chart's left edge, one bar per strike
+// from the exporter's "strikes" flat [strike, net_gex, strike, net_gex, ...] array (same
+// anchor-left/bar-width-proportional-to-magnitude idiom as WyckoffVPLevels.cs's volume
+// histogram), green for call-dominated (net_gex >= 0) strikes and red for put-dominated.
+//
+// SCOPE still not built (deferred, per the control-board row): all gamma-flip lines (only
+// the nearest is in the export today), regime/coverage/vol-drift text box, toolbar on/off
+// buttons.
 //
 // RULE (CLAUDE.md): lives in nt8/ committed. Deploy to Documents\...\Custom\Indicators\ then F5.
 // ⚠ OnRender/SharpDX errors are NOT caught by nt8_compile_check — F5 is the real test.
@@ -30,6 +44,9 @@ using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using System.Xml.Serialization;
 using NinjaTrader.Cbi;
 using NinjaTrader.Gui;
@@ -55,26 +72,150 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private DateTime fileStamp = DateTime.MinValue;
 		private double? spot, callWall, putWall, flip;
 		private string regime = "", asOf = "";
+		private double[] strikesFlat = new double[0];
+
+		// ---- current-trading-day open bar (zones start here, not at the chart's left edge) ----
+		private SessionIterator _dayIter;
+		private DateTime _curTradingDay = NinjaTrader.Core.Globals.MinDate;
+		private int _ethDayStartBar = -1;
+
+		private struct ZoneLabel { public float trueY; public float y; public string text; public WMBrush brush; }
+		private readonly List<ZoneLabel> _labels = new List<ZoneLabel>();
+
+		// ---- chart-toolbar expiry/sign controls (writes control_{Ticker}.json; the
+		// exporter reads it next pull and re-queries Edge GEX Lab's /api/map with the
+		// matching expiries=/signed= filter — see scripts/gexlab_edge_export.py) ----
+		private Chart _chartWindow;
+		private bool _buttonsAdded;
+		private static readonly int?[] DteValues = { 0, 1, 2, 3, 4, 7, null };
+		private static readonly string[] DteLabels = { "0DTE", "+1d", "+2d", "+3d", "+4d", "+7d", "All" };
+		private Button[] _dteButtons;
+		private Button _signedButton;
+		private int? _curMaxDte = null;
+		private bool _curSigned = true;
 
 		protected override void OnStateChange()
 		{
 			if (State == State.SetDefaults)
 			{
 				Name = "EdgeGexLabLevels";
-				Description = "Flip / Call Wall / Put Support zones from a local Edge GEX Lab export (scripts/gexlab_edge_export.py).";
+				Description = "Flip / Call Wall / Put Support zones + GEX-by-strike profile from a local Edge GEX Lab export (scripts/gexlab_edge_export.py).";
 				IsOverlay = true;
 				IsChartOnly = true;
 				DisplayInDataBox = false;
 				PaintPriceMarkers = false;
 
+				Ticker = "SPX";
 				JsonFilePath = @"C:\Users\Admin\myquant\data\gexlab_edge\levels_SPX.json";
 
 				CallWall_Enabled = true; CallWall_Label = "Call Wall";   CallWall_Color = System.Windows.Media.Brushes.OrangeRed; CallWall_Opacity = 35; CallWall_WidthPoints = 4;
 				PutWall_Enabled  = true; PutWall_Label  = "Put Support"; PutWall_Color  = System.Windows.Media.Brushes.LimeGreen; PutWall_Opacity = 35; PutWall_WidthPoints = 4;
 				Flip_Enabled     = true; Flip_Label     = "Flip";        Flip_Color     = System.Windows.Media.Brushes.Gold;      Flip_Opacity    = 35; Flip_WidthPoints = 4;
 
+				Profile_Enabled = false;
+				Profile_PosColor = System.Windows.Media.Brushes.SteelBlue;
+				Profile_NegColor = System.Windows.Media.Brushes.Firebrick;
+				Profile_Opacity = 45;
+				Profile_WidthPx = 140;
+
 				LabelFontSize = 11;
 			}
+			else if (State == State.DataLoaded)
+			{
+				_dayIter = new SessionIterator(Bars);
+			}
+			else if (State == State.Realtime)
+			{
+				if (ChartControl != null && !_buttonsAdded)
+					ChartControl.Dispatcher.InvokeAsync((Action)(() => { AddButtons(); }));
+			}
+			else if (State == State.Terminated)
+			{
+				if (_chartWindow != null && ChartControl != null)
+					ChartControl.Dispatcher.InvokeAsync((Action)(() => { RemoveButtons(); }));
+			}
+		}
+
+		// ---- chart-toolbar buttons: which expiries + sign convention feed the export ----
+		private void AddButtons()
+		{
+			_chartWindow = Window.GetWindow(ChartControl.Parent) as Chart;
+			if (_chartWindow == null) return;
+
+			var style = new Style(typeof(Button));
+			style.Setters.Add(new Setter(Button.FontSizeProperty, 11.0));
+			style.Setters.Add(new Setter(Button.MarginProperty, new Thickness(1, 0, 1, 0)));
+			style.Setters.Add(new Setter(Button.PaddingProperty, new Thickness(4, 1, 4, 1)));
+
+			_dteButtons = new Button[DteLabels.Length];
+			for (int i = 0; i < DteLabels.Length; i++)
+			{
+				var b = new Button { Content = DteLabels[i], Style = style, Tag = i };
+				b.Click += DteButtonClick;
+				_chartWindow.MainMenu.Add(b);
+				_dteButtons[i] = b;
+			}
+
+			_signedButton = new Button { Style = style };
+			_signedButton.Click += SignedButtonClick;
+			_chartWindow.MainMenu.Add(_signedButton);
+
+			UpdateButtonVisuals();
+			_buttonsAdded = true;
+		}
+
+		private void RemoveButtons()
+		{
+			if (_dteButtons != null)
+				foreach (Button b in _dteButtons)
+					if (b != null) { _chartWindow.MainMenu.Remove(b); b.Click -= DteButtonClick; }
+			if (_signedButton != null) { _chartWindow.MainMenu.Remove(_signedButton); _signedButton.Click -= SignedButtonClick; }
+		}
+
+		private void DteButtonClick(object sender, RoutedEventArgs e)
+		{
+			var b = sender as Button;
+			if (b == null) return;
+			_curMaxDte = DteValues[(int)b.Tag];
+			WriteControl();
+			UpdateButtonVisuals();
+		}
+
+		private void SignedButtonClick(object sender, RoutedEventArgs e)
+		{
+			_curSigned = !_curSigned;
+			WriteControl();
+			UpdateButtonVisuals();
+		}
+
+		private void UpdateButtonVisuals()
+		{
+			if (_dteButtons != null)
+				for (int i = 0; i < _dteButtons.Length; i++)
+				{
+					bool active = DteValues[i] == _curMaxDte;
+					_dteButtons[i].Background = active ? System.Windows.Media.Brushes.DodgerBlue : System.Windows.Media.Brushes.Transparent;
+					_dteButtons[i].Foreground = active ? System.Windows.Media.Brushes.White : System.Windows.Media.Brushes.Gray;
+					_dteButtons[i].FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
+				}
+			if (_signedButton != null)
+				_signedButton.Content = _curSigned ? "Calls +/Puts -" : "Unsigned";
+		}
+
+		// Writes data/gexlab_edge/control_{Ticker}.json next to JsonFilePath. Not atomic
+		// (unlike Reload()'s read side) — this only fires on a user click, not a hot loop,
+		// so the brief non-atomic window is an acceptable tradeoff for staying simple.
+		private void WriteControl()
+		{
+			try
+			{
+				string dir = Path.GetDirectoryName(JsonFilePath);
+				string path = Path.Combine(dir, "control_" + Ticker.ToUpperInvariant() + ".json");
+				string json = "{\"max_dte\": " + (_curMaxDte.HasValue ? _curMaxDte.Value.ToString(CultureInfo.InvariantCulture) : "null")
+					+ ", \"signed\": " + (_curSigned ? "true" : "false") + "}";
+				File.WriteAllText(path, json);
+			}
+			catch { /* best-effort; next click retries */ }
 		}
 
 		// ---- file load (mtime-watched; cheap no-op when unchanged) ----
@@ -94,12 +235,13 @@ namespace NinjaTrader.NinjaScript.Indicators
 				flip = ExtractNumber(text, "flip");
 				regime = ExtractString(text, "regime");
 				asOf = ExtractString(text, "as_of");
+				strikesFlat = ParseStrikes(text);
 			}
 			catch { /* half-written file this render; the exporter writes atomically, next render re-reads */ }
 		}
 
-		// Minimal hand-rolled extraction — the exporter writes a flat 8-field object we
-		// control on our own side, so a real JSON library is unneeded weight here.
+		// Minimal hand-rolled extraction — the exporter writes a flat object plus one flat
+		// numeric array we control on our own side, so a real JSON library is unneeded weight.
 		private static double? ExtractNumber(string json, string key)
 		{
 			string marker = "\"" + key + "\":";
@@ -126,7 +268,42 @@ namespace NinjaTrader.NinjaScript.Indicators
 			return json.Substring(i + 1, j - i - 1);
 		}
 
-		protected override void OnBarUpdate() { }
+		// "strikes": [6570.0, -4169462.63, 6575.0, -60182301.04, ...] — a flat JSON array
+		// (strike, net_gex pairs), not an array of objects, specifically so this is a plain
+		// comma-split instead of a real JSON array-of-arrays parse.
+		private static double[] ParseStrikes(string json)
+		{
+			string marker = "\"strikes\":";
+			int i = json.IndexOf(marker, StringComparison.Ordinal);
+			if (i < 0) return new double[0];
+			i = json.IndexOf('[', i + marker.Length);
+			if (i < 0) return new double[0];
+			int j = json.IndexOf(']', i + 1);
+			if (j < 0) return new double[0];
+			string inner = json.Substring(i + 1, j - i - 1).Trim();
+			if (inner.Length == 0) return new double[0];
+			string[] parts = inner.Split(',');
+			var list = new List<double>(parts.Length);
+			foreach (string p in parts)
+			{
+				double v;
+				if (double.TryParse(p.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out v)) list.Add(v);
+			}
+			return list.ToArray();
+		}
+
+		protected override void OnBarUpdate()
+		{
+			if (_dayIter == null) return;
+			DateTime tradingDay;
+			try { tradingDay = _dayIter.GetTradingDay(Time[0]); }
+			catch { return; }
+			if (tradingDay != _curTradingDay)
+			{
+				_curTradingDay = tradingDay;
+				_ethDayStartBar = CurrentBar;
+			}
+		}
 
 		protected override void OnRender(ChartControl chartControl, ChartScale chartScale)
 		{
@@ -136,9 +313,20 @@ namespace NinjaTrader.NinjaScript.Indicators
 			float panelLeft = (float)ChartPanel.X;
 			float panelRight = (float)(ChartPanel.X + ChartPanel.W);
 
-			DrawZone(chartScale, panelLeft, panelRight, CallWall_Enabled, callWall, CallWall_WidthPoints, CallWall_Color, CallWall_Opacity, CallWall_Label);
-			DrawZone(chartScale, panelLeft, panelRight, PutWall_Enabled, putWall, PutWall_WidthPoints, PutWall_Color, PutWall_Opacity, PutWall_Label);
-			DrawZone(chartScale, panelLeft, panelRight, Flip_Enabled, flip, Flip_WidthPoints, Flip_Color, Flip_Opacity, Flip_Label);
+			float zoneLeft = panelLeft;
+			if (_ethDayStartBar >= 0)
+			{
+				zoneLeft = chartControl.GetXByBarIndex(ChartBars, _ethDayStartBar);
+				zoneLeft = Math.Max(panelLeft, Math.Min(panelRight, zoneLeft));
+			}
+
+			DrawProfile(chartScale, panelLeft);
+
+			_labels.Clear();
+			DrawZone(chartScale, zoneLeft, panelRight, CallWall_Enabled, callWall, CallWall_WidthPoints, CallWall_Color, CallWall_Opacity, CallWall_Label);
+			DrawZone(chartScale, zoneLeft, panelRight, PutWall_Enabled, putWall, PutWall_WidthPoints, PutWall_Color, PutWall_Opacity, PutWall_Label);
+			DrawZone(chartScale, zoneLeft, panelRight, Flip_Enabled, flip, Flip_WidthPoints, Flip_Color, Flip_Opacity, Flip_Label);
+			DrawRightLabels(panelRight);
 		}
 
 		private void DrawZone(ChartScale chartScale, float left, float right, bool enabled, double? price, double widthPoints, WMBrush brush, int opacityPct, string label)
@@ -159,20 +347,85 @@ namespace NinjaTrader.NinjaScript.Indicators
 				RenderTarget.FillRectangle(new RectangleF(left, yTop, right - left, Math.Max(1f, yBot - yTop)), fillBrush);
 				RenderTarget.DrawLine(new Vector2(left, yTop), new Vector2(right, yTop), lineBrush, 1f);
 				RenderTarget.DrawLine(new Vector2(left, yBot), new Vector2(right, yBot), lineBrush, 1f);
-
-				if (!string.IsNullOrEmpty(label))
-				{
-					TextFormat tf = new TextFormat(NinjaTrader.Core.Globals.DirectWriteFactory, "Arial", LabelFontSize);
-					try
-					{
-						string text = label + " " + price.Value.ToString("0.##", CultureInfo.InvariantCulture);
-						float ty = (yTop + yBot) / 2f - LabelFontSize * 0.6f;
-						RenderTarget.DrawText(text, tf, new RectangleF(left + 4f, ty, 260f, LabelFontSize + 6f), lineBrush);
-					}
-					finally { tf.Dispose(); }
-				}
 			}
 			finally { fillBrush.Dispose(); lineBrush.Dispose(); }
+
+			if (!string.IsNullOrEmpty(label))
+			{
+				float mid = (yTop + yBot) / 2f;
+				_labels.Add(new ZoneLabel { trueY = mid, y = mid, text = label + " " + price.Value.ToString("0.##", CultureInfo.InvariantCulture), brush = brush });
+			}
+		}
+
+		// Right-aligned, full opacity (independent of the zone fill's own opacity — that's
+		// the point: the zone can stay faint while its label stays readable), de-collided
+		// top-to-bottom with a leader line when pushed off its true level.
+		private void DrawRightLabels(float panelRight)
+		{
+			if (_labels.Count == 0) return;
+			_labels.Sort(delegate (ZoneLabel a, ZoneLabel b) { return a.trueY.CompareTo(b.trueY); });
+			float gap = LabelFontSize + 6f;
+			for (int i = 1; i < _labels.Count; i++)
+			{
+				ZoneLabel L = _labels[i];
+				float minY = _labels[i - 1].y + gap;
+				if (L.y < minY) { L.y = minY; _labels[i] = L; }
+			}
+
+			float colW = LabelFontSize * 11f;
+			float x = panelRight - colW - 6f;
+			TextFormat tf = new TextFormat(NinjaTrader.Core.Globals.DirectWriteFactory, "Arial", LabelFontSize);
+			try
+			{
+				foreach (ZoneLabel L in _labels)
+				{
+					if (Math.Abs(L.y - L.trueY) > 1.5f)
+					{
+						var leaderBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(L.brush, 0.6f));
+						try { RenderTarget.DrawLine(new Vector2(panelRight - 2f, L.trueY), new Vector2(x + colW, L.y + LabelFontSize * 0.5f), leaderBrush, 0.6f); }
+						finally { leaderBrush.Dispose(); }
+					}
+					var textBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(L.brush, 1f));
+					try { RenderTarget.DrawText(L.text, tf, new RectangleF(x, L.y, colW, LabelFontSize + 6f), textBrush); }
+					finally { textBrush.Dispose(); }
+				}
+			}
+			finally { tf.Dispose(); }
+		}
+
+		// VP-style histogram: one bar per strike, width proportional to |net_gex| relative to
+		// the largest magnitude on screen, anchored at the chart's left edge (a snapshot
+		// distribution, not time-anchored, so it ignores the ETH-session-start used by the
+		// 3 zones above).
+		private void DrawProfile(ChartScale chartScale, float panelLeft)
+		{
+			if (!Profile_Enabled || strikesFlat.Length < 4) return;
+
+			double maxAbs = 0;
+			for (int i = 1; i < strikesFlat.Length; i += 2)
+				maxAbs = Math.Max(maxAbs, Math.Abs(strikesFlat[i]));
+			if (maxAbs <= 0) return;
+
+			double stepPoints = Math.Abs(strikesFlat[2] - strikesFlat[0]);
+			if (stepPoints <= 0) stepPoints = 5.0;
+			float rowH = Math.Abs(chartScale.GetYByValue(0.0) - chartScale.GetYByValue(stepPoints));
+			if (rowH < 1f) rowH = 1f;
+
+			var posBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(Profile_PosColor, Profile_Opacity / 100f));
+			var negBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(Profile_NegColor, Profile_Opacity / 100f));
+			try
+			{
+				for (int i = 0; i + 1 < strikesFlat.Length; i += 2)
+				{
+					double strike = strikesFlat[i];
+					double gex = strikesFlat[i + 1];
+					float y = chartScale.GetYByValue(strike);
+					float w = (float)(Profile_WidthPx * Math.Abs(gex) / maxAbs);
+					var brush = gex >= 0 ? posBrush : negBrush;
+					RenderTarget.FillRectangle(new RectangleF(panelLeft, y - rowH / 2f, w, Math.Max(1f, rowH - 0.5f)), brush);
+				}
+			}
+			finally { posBrush.Dispose(); negBrush.Dispose(); }
 		}
 
 		private static Color4 ToColor4(WMBrush b, float alpha)
@@ -189,12 +442,15 @@ namespace NinjaTrader.NinjaScript.Indicators
 		[Display(Name = "JSON file path", Order = 0, GroupName = "0 Data source", Description = "Written by scripts/gexlab_edge_export.py")]
 		public string JsonFilePath { get; set; }
 
+		[Display(Name = "Ticker", Order = 1, GroupName = "0 Data source", Description = "Must match the exporter's --ticker; used to name control_{Ticker}.json for the toolbar buttons.")]
+		public string Ticker { get; set; }
+
 		// ---- Call Wall ----
 		[Display(Name = "Enabled", Order = 0, GroupName = "1 Call Wall")] public bool CallWall_Enabled { get; set; }
 		[Display(Name = "Label", Order = 1, GroupName = "1 Call Wall")] public string CallWall_Label { get; set; }
 		[XmlIgnore] [Display(Name = "Color", Order = 2, GroupName = "1 Call Wall")] public WMBrush CallWall_Color { get; set; }
 		[Browsable(false)] public string CallWall_ColorSerialize { get { return Serialize.BrushToString(CallWall_Color); } set { CallWall_Color = Serialize.StringToBrush(value); } }
-		[Range(0, 100)] [Display(Name = "Opacity %", Order = 3, GroupName = "1 Call Wall")] public int CallWall_Opacity { get; set; }
+		[Range(0, 100)] [Display(Name = "Zone opacity %", Order = 3, GroupName = "1 Call Wall")] public int CallWall_Opacity { get; set; }
 		[Range(0.25, 500)] [Display(Name = "Zone width (points)", Order = 4, GroupName = "1 Call Wall")] public double CallWall_WidthPoints { get; set; }
 
 		// ---- Put Support (put wall) ----
@@ -202,7 +458,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 		[Display(Name = "Label", Order = 1, GroupName = "2 Put Support")] public string PutWall_Label { get; set; }
 		[XmlIgnore] [Display(Name = "Color", Order = 2, GroupName = "2 Put Support")] public WMBrush PutWall_Color { get; set; }
 		[Browsable(false)] public string PutWall_ColorSerialize { get { return Serialize.BrushToString(PutWall_Color); } set { PutWall_Color = Serialize.StringToBrush(value); } }
-		[Range(0, 100)] [Display(Name = "Opacity %", Order = 3, GroupName = "2 Put Support")] public int PutWall_Opacity { get; set; }
+		[Range(0, 100)] [Display(Name = "Zone opacity %", Order = 3, GroupName = "2 Put Support")] public int PutWall_Opacity { get; set; }
 		[Range(0.25, 500)] [Display(Name = "Zone width (points)", Order = 4, GroupName = "2 Put Support")] public double PutWall_WidthPoints { get; set; }
 
 		// ---- Flip (nearest zero-gamma) ----
@@ -210,10 +466,19 @@ namespace NinjaTrader.NinjaScript.Indicators
 		[Display(Name = "Label", Order = 1, GroupName = "3 Flip")] public string Flip_Label { get; set; }
 		[XmlIgnore] [Display(Name = "Color", Order = 2, GroupName = "3 Flip")] public WMBrush Flip_Color { get; set; }
 		[Browsable(false)] public string Flip_ColorSerialize { get { return Serialize.BrushToString(Flip_Color); } set { Flip_Color = Serialize.StringToBrush(value); } }
-		[Range(0, 100)] [Display(Name = "Opacity %", Order = 3, GroupName = "3 Flip")] public int Flip_Opacity { get; set; }
+		[Range(0, 100)] [Display(Name = "Zone opacity %", Order = 3, GroupName = "3 Flip")] public int Flip_Opacity { get; set; }
 		[Range(0.25, 500)] [Display(Name = "Zone width (points)", Order = 4, GroupName = "3 Flip")] public double Flip_WidthPoints { get; set; }
 
-		[Range(6, 24)] [Display(Name = "Label font size", Order = 0, GroupName = "4 Display")]
+		// ---- GEX-by-strike profile (VP-style histogram) ----
+		[Display(Name = "Enabled", Order = 0, GroupName = "4 GEX Profile")] public bool Profile_Enabled { get; set; }
+		[XmlIgnore] [Display(Name = "Call-dominated color (net GEX >= 0)", Order = 1, GroupName = "4 GEX Profile")] public WMBrush Profile_PosColor { get; set; }
+		[Browsable(false)] public string Profile_PosColorSerialize { get { return Serialize.BrushToString(Profile_PosColor); } set { Profile_PosColor = Serialize.StringToBrush(value); } }
+		[XmlIgnore] [Display(Name = "Put-dominated color (net GEX < 0)", Order = 2, GroupName = "4 GEX Profile")] public WMBrush Profile_NegColor { get; set; }
+		[Browsable(false)] public string Profile_NegColorSerialize { get { return Serialize.BrushToString(Profile_NegColor); } set { Profile_NegColor = Serialize.StringToBrush(value); } }
+		[Range(0, 100)] [Display(Name = "Opacity %", Order = 3, GroupName = "4 GEX Profile")] public int Profile_Opacity { get; set; }
+		[Range(20, 600)] [Display(Name = "Max bar width (px)", Order = 4, GroupName = "4 GEX Profile")] public int Profile_WidthPx { get; set; }
+
+		[Range(6, 24)] [Display(Name = "Label font size", Order = 0, GroupName = "5 Display")]
 		public int LabelFontSize { get; set; }
 
 		#endregion

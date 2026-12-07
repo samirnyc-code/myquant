@@ -27,11 +27,29 @@ def levels_path(ticker: str) -> str:
     return os.path.join(DATA_DIR, f"levels_{ticker.upper()}.json")
 
 
+def control_path(ticker: str) -> str:
+    return os.path.join(DATA_DIR, f"control_{ticker.upper()}.json")
+
+
 def atomic_write(path: str, text: str) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+def read_control(ticker: str) -> dict:
+    """Written by the NT8 indicator's toolbar buttons (max_dte=null means "All" expiries,
+    the same default as if this file never existed; signed defaults to True)."""
+    path = control_path(ticker)
+    if not os.path.exists(path):
+        return {"max_dte": None, "signed": True}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            c = json.load(f)
+        return {"max_dte": c.get("max_dte"), "signed": bool(c.get("signed", True))}
+    except Exception:
+        return {"max_dte": None, "signed": True}
 
 
 def append_log(row: dict) -> None:
@@ -44,10 +62,28 @@ def append_log(row: dict) -> None:
 
 
 def pull_once(base_url: str, ticker: str) -> dict:
-    resp = requests.get(f"{base_url}/api/map", params={"ticker": ticker}, timeout=10)
+    control = read_control(ticker)
+    params = {"ticker": ticker, "signed": str(control["signed"]).lower()}
+
+    if control["max_dte"] is not None:
+        exp_resp = requests.get(f"{base_url}/api/expirations", params={"ticker": ticker}, timeout=10)
+        exp_resp.raise_for_status()
+        available = exp_resp.json().get("expirations", [])
+        chosen = [e["date"] for e in available if e.get("dte", 0) <= control["max_dte"]]
+        if chosen:
+            params["expiries"] = ",".join(chosen)
+
+    resp = requests.get(f"{base_url}/api/map", params=params, timeout=10)
     resp.raise_for_status()
     d = resp.json()
     levels = d.get("levels", {})
+    # Flat [strike, net_gex, strike, net_gex, ...] array — deliberately not a JSON array
+    # of objects/pairs so the NT8 side can parse it with a plain comma-split instead of a
+    # real JSON parser (see EdgeGexLabLevels.cs's ParseStrikes).
+    strikes_flat = []
+    for row in d.get("strikes", []):
+        strikes_flat.append(round(row["strike"], 2))
+        strikes_flat.append(round(row["net_gex"], 0))
     out = {
         "ticker": d.get("ticker", ticker),
         "as_of": d.get("as_of"),
@@ -58,6 +94,9 @@ def pull_once(base_url: str, ticker: str) -> dict:
         "put_wall": levels.get("put_wall"),
         "flip": levels.get("nearest_zero_gamma"),
         "regime": levels.get("regime"),
+        "max_dte": control["max_dte"],
+        "signed_mode": control["signed"],
+        "strikes": strikes_flat,
     }
     return out
 
@@ -79,7 +118,7 @@ def main() -> int:
             print(f"[gexlab_edge_export] pull failed: {exc}", file=sys.stderr)
             return
         atomic_write(levels_path(args.ticker), json.dumps(out, indent=2))
-        append_log(out)
+        append_log({k: v for k, v in out.items() if k != "strikes"})
         print(
             f"[gexlab_edge_export] {out['ticker']} spot={out['spot']} "
             f"call_wall={out['call_wall']} put_wall={out['put_wall']} flip={out['flip']}"
