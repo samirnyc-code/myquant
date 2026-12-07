@@ -93,10 +93,13 @@ namespace NinjaTrader.NinjaScript.Indicators
 		// see scripts/gexlab_edge_export.py) ----
 		private Chart _chartWindow;
 		private bool _buttonsAdded;
-		private static readonly int?[] DteValues = { 0, 1, 2, 3, 4, 7, null };
+		// -1 = "All" (every available expiry combined) — matches the exporter's own
+		// default (confirmed live against the browser's actual SPX session, which has
+		// every expiry individually selected, not the fresh-ticker nearest-only default).
+		private static readonly int[] DteValues = { 0, 1, 2, 3, 4, 7, -1 };
 		private static readonly string[] DteLabels = { "0DTE", "+1d", "+2d", "+3d", "+4d", "+7d", "All" };
 		private Button[] _dteButtons;
-		private int? _curMaxDte = null;
+		private int _curMaxDte = -1;
 
 		private static readonly int[] BandValues = { 2, 5, 10 };
 		private Button[] _bandButtons;
@@ -264,7 +267,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 			{
 				string dir = Path.GetDirectoryName(JsonFilePath);
 				string path = Path.Combine(dir, "control_" + Ticker.ToUpperInvariant() + ".json");
-				string json = "{\"max_dte\": " + (_curMaxDte.HasValue ? _curMaxDte.Value.ToString(CultureInfo.InvariantCulture) : "null")
+				string json = "{\"max_dte\": " + _curMaxDte.ToString(CultureInfo.InvariantCulture)
 					+ ", \"band_pct\": " + (_curBandPct.HasValue ? _curBandPct.Value.ToString(CultureInfo.InvariantCulture) : "null") + "}";
 				File.WriteAllText(path, json);
 			}

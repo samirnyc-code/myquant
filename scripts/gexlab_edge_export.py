@@ -39,18 +39,25 @@ def atomic_write(path: str, text: str) -> None:
 
 
 def read_control(ticker: str) -> dict:
-    """Written by the NT8 indicator's toolbar buttons (max_dte=null means "All" expiries,
-    band_pct=null means auto-pick like the web app does, signed is always True — the
-    Calls+/Puts- vs Unsigned toggle was dropped per user request)."""
+    """Written by the NT8 indicator's toolbar buttons. max_dte: 0/1/2/3/4/7 caps to
+    expiries with dte <= that; -1 means "All" (every available expiry combined); no
+    control file yet = -1 (All) — confirmed LIVE against the browser on the SPX ticker
+    (2026-12-07): its persisted selection there has every expiry individually toggled on
+    ("all 6 expiries", 2,373 contracts), matching our own unfiltered pull exactly (same
+    contract count, call_wall/put_wall/flip within a few points after reversing the small
+    ES futures-view basis). A fresh/never-touched ticker's own code default is actually
+    "nearest expiry only" (web/src/screens/LiveMap.tsx's `nearestExpiry(...)`), but that
+    does NOT reflect this ticker's actual persisted state, so match the real one instead.
+    band_pct=null means auto-pick like the web app does."""
     path = control_path(ticker)
     if not os.path.exists(path):
-        return {"max_dte": None, "band_pct": None}
+        return {"max_dte": -1, "band_pct": None}
     try:
         with open(path, "r", encoding="utf-8") as f:
             c = json.load(f)
-        return {"max_dte": c.get("max_dte"), "band_pct": c.get("band_pct")}
+        return {"max_dte": c.get("max_dte", -1), "band_pct": c.get("band_pct")}
     except Exception:
-        return {"max_dte": None, "band_pct": None}
+        return {"max_dte": -1, "band_pct": None}
 
 
 # Same algorithm as the web app's own LiveMap.tsx "autoRange": the widest of 10/5/2%
@@ -76,11 +83,12 @@ def pull_once(base_url: str, ticker: str) -> dict:
     control = read_control(ticker)
     params = {"ticker": ticker, "signed": "true"}
 
-    if control["max_dte"] is not None:
+    max_dte = control["max_dte"]
+    if max_dte is not None and max_dte >= 0:  # -1 = "All", skip the filter entirely
         exp_resp = requests.get(f"{base_url}/api/expirations", params={"ticker": ticker}, timeout=10)
         exp_resp.raise_for_status()
         available = exp_resp.json().get("expirations", [])
-        chosen = [e["date"] for e in available if e.get("dte", 0) <= control["max_dte"]]
+        chosen = [e["date"] for e in available if e.get("dte", 0) <= max_dte]
         if chosen:
             params["expiries"] = ",".join(chosen)
 
