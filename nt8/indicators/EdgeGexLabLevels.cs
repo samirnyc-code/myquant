@@ -25,12 +25,15 @@
 // bottom with a leader line back to the zone when pushed — same idiom as
 // WyckoffVPLevels.cs's DrawLabels (chart-label-no-overlap is a hard rule here).
 //
-// GEX profile: a VP-style histogram anchored at the chart's RIGHT edge (growing leftward),
-// one bar per strike from the exporter's "strikes" flat [strike, net_gex, strike, net_gex,
-// ...] array, green for call-dominated (net_gex >= 0) strikes and red for put-dominated.
-// The exporter pre-filters which strikes are included to a %-of-spot band (2/5/10%, or
-// auto — same widest-that-fits-under-80-bars algorithm as the web app's own LiveMap.tsx
-// autoRange) so the ladder doesn't massively outnumber what the browser itself shows.
+// GEX profile: a two-sided diverging bar per strike — calls (green) extend right from a
+// zero-line, puts (purple) extend left from the SAME zero-line, same convention as Edge
+// GEX Lab's own "GEX BY STRIKE" browser chart (a single net-sign bar doesn't look
+// anything like it — tried that first, wrong). The zero-line sits a fixed width in from
+// the chart's right edge. Fed by the exporter's "strikes" flat (strike, call_gex,
+// put_gex) triplets. The exporter pre-filters which strikes are included to a %-of-spot
+// band (2/5/10%, or auto — same widest-that-fits-under-80-bars algorithm as the web
+// app's own LiveMap.tsx autoRange) so the ladder doesn't massively outnumber what the
+// browser itself shows.
 //
 // Chart-toolbar buttons: 0DTE/+1d/+2d/+3d/+4d/+7d/All (which expiries feed the map),
 // 2%/5%/10% (click again to return to auto), and two master show/hide switches — Levels
@@ -130,9 +133,9 @@ namespace NinjaTrader.NinjaScript.Indicators
 				Flip_Enabled     = true; Flip_Label     = "Flip";        Flip_Color     = System.Windows.Media.Brushes.Gold;      Flip_Opacity    = 35; Flip_WidthPoints = 4;
 
 				Profile_Enabled = false;
-				Profile_PosColor = System.Windows.Media.Brushes.SteelBlue;
-				Profile_NegColor = System.Windows.Media.Brushes.Firebrick;
-				Profile_Opacity = 45;
+				Profile_PosColor = System.Windows.Media.Brushes.LimeGreen;
+				Profile_NegColor = System.Windows.Media.Brushes.MediumPurple;
+				Profile_Opacity = 70;
 				Profile_WidthPx = 140;
 
 				LabelFontSize = 11;
@@ -324,9 +327,9 @@ namespace NinjaTrader.NinjaScript.Indicators
 			return json.Substring(i + 1, j - i - 1);
 		}
 
-		// "strikes": [6570.0, -4169462.63, 6575.0, -60182301.04, ...] — a flat JSON array
-		// (strike, net_gex pairs), not an array of objects, specifically so this is a plain
-		// comma-split instead of a real JSON array-of-arrays parse.
+		// "strikes": [6570.0, 20224.49, -4189687.12, 6575.0, 11034.57, -60193335.61, ...] —
+		// flat (strike, call_gex, put_gex) triplets, not an array of objects, specifically
+		// so this is a plain comma-split instead of a real JSON array-of-arrays parse.
 		private static double[] ParseStrikes(string json)
 		{
 			string marker = "\"strikes\":";
@@ -452,39 +455,50 @@ namespace NinjaTrader.NinjaScript.Indicators
 			finally { tf.Dispose(); }
 		}
 
-		// VP-style histogram: one bar per strike, width proportional to |net_gex| relative to
-		// the largest magnitude on screen, anchored at the chart's RIGHT edge growing
-		// leftward (a snapshot distribution, not time-anchored, so it ignores the
-		// ETH-session-start used by the 3 zones above).
+		// Two-sided diverging bar per strike — calls (green) extend right from a zero-line,
+		// puts (purple) extend left from the SAME zero-line — same visual convention as
+		// Edge GEX Lab's own "GEX BY STRIKE" browser chart. The zero-line sits
+		// Profile_WidthPx in from the chart's right edge (a fixed-width lane hugging the
+		// right side, per explicit ask), not centered on the whole chart.
 		private void DrawProfile(ChartScale chartScale, float panelRight)
 		{
-			if (!Profile_Enabled || strikesFlat.Length < 4) return;
+			if (!Profile_Enabled || strikesFlat.Length < 6) return;
 
 			double maxAbs = 0;
-			for (int i = 1; i < strikesFlat.Length; i += 2)
+			for (int i = 1; i + 1 < strikesFlat.Length; i += 3)
+			{
 				maxAbs = Math.Max(maxAbs, Math.Abs(strikesFlat[i]));
+				maxAbs = Math.Max(maxAbs, Math.Abs(strikesFlat[i + 1]));
+			}
 			if (maxAbs <= 0) return;
 
-			double stepPoints = Math.Abs(strikesFlat[2] - strikesFlat[0]);
+			double stepPoints = Math.Abs(strikesFlat[3] - strikesFlat[0]);
 			if (stepPoints <= 0) stepPoints = 5.0;
 			float rowH = Math.Abs(chartScale.GetYByValue(0.0) - chartScale.GetYByValue(stepPoints));
 			if (rowH < 1f) rowH = 1f;
 
+			float zeroX = panelRight - Profile_WidthPx;
+
 			var posBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(Profile_PosColor, Profile_Opacity / 100f));
 			var negBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(Profile_NegColor, Profile_Opacity / 100f));
+			var axisBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(System.Windows.Media.Brushes.Gray, 0.5f));
 			try
 			{
-				for (int i = 0; i + 1 < strikesFlat.Length; i += 2)
+				RenderTarget.DrawLine(new Vector2(zeroX, (float)ChartPanel.Y), new Vector2(zeroX, (float)(ChartPanel.Y + ChartPanel.H)), axisBrush, 1f);
+
+				for (int i = 0; i + 2 < strikesFlat.Length; i += 3)
 				{
 					double strike = strikesFlat[i];
-					double gex = strikesFlat[i + 1];
+					double callGex = strikesFlat[i + 1];
+					double putGex = strikesFlat[i + 2];
 					float y = chartScale.GetYByValue(strike);
-					float w = (float)(Profile_WidthPx * Math.Abs(gex) / maxAbs);
-					var brush = gex >= 0 ? posBrush : negBrush;
-					RenderTarget.FillRectangle(new RectangleF(panelRight - w, y - rowH / 2f, w, Math.Max(1f, rowH - 0.5f)), brush);
+					float wCall = (float)(Profile_WidthPx * Math.Abs(callGex) / maxAbs);
+					float wPut = (float)(Profile_WidthPx * Math.Abs(putGex) / maxAbs);
+					RenderTarget.FillRectangle(new RectangleF(zeroX, y - rowH / 2f, wCall, Math.Max(1f, rowH - 0.5f)), posBrush);
+					RenderTarget.FillRectangle(new RectangleF(zeroX - wPut, y - rowH / 2f, wPut, Math.Max(1f, rowH - 0.5f)), negBrush);
 				}
 			}
-			finally { posBrush.Dispose(); negBrush.Dispose(); }
+			finally { posBrush.Dispose(); negBrush.Dispose(); axisBrush.Dispose(); }
 		}
 
 		private static Color4 ToColor4(WMBrush b, float alpha)
@@ -528,14 +542,14 @@ namespace NinjaTrader.NinjaScript.Indicators
 		[Range(0, 100)] [Display(Name = "Zone opacity %", Order = 3, GroupName = "3 Flip")] public int Flip_Opacity { get; set; }
 		[Range(0.25, 500)] [Display(Name = "Zone width (points)", Order = 4, GroupName = "3 Flip")] public double Flip_WidthPoints { get; set; }
 
-		// ---- GEX-by-strike profile (VP-style histogram) ----
+		// ---- GEX-by-strike profile (two-sided diverging bar, matches the browser's own "GEX BY STRIKE" chart) ----
 		[Display(Name = "Enabled", Order = 0, GroupName = "4 GEX Profile")] public bool Profile_Enabled { get; set; }
-		[XmlIgnore] [Display(Name = "Call-dominated color (net GEX >= 0)", Order = 1, GroupName = "4 GEX Profile")] public WMBrush Profile_PosColor { get; set; }
+		[XmlIgnore] [Display(Name = "Calls color", Order = 1, GroupName = "4 GEX Profile")] public WMBrush Profile_PosColor { get; set; }
 		[Browsable(false)] public string Profile_PosColorSerialize { get { return Serialize.BrushToString(Profile_PosColor); } set { Profile_PosColor = Serialize.StringToBrush(value); } }
-		[XmlIgnore] [Display(Name = "Put-dominated color (net GEX < 0)", Order = 2, GroupName = "4 GEX Profile")] public WMBrush Profile_NegColor { get; set; }
+		[XmlIgnore] [Display(Name = "Puts color", Order = 2, GroupName = "4 GEX Profile")] public WMBrush Profile_NegColor { get; set; }
 		[Browsable(false)] public string Profile_NegColorSerialize { get { return Serialize.BrushToString(Profile_NegColor); } set { Profile_NegColor = Serialize.StringToBrush(value); } }
 		[Range(0, 100)] [Display(Name = "Opacity %", Order = 3, GroupName = "4 GEX Profile")] public int Profile_Opacity { get; set; }
-		[Range(20, 600)] [Display(Name = "Max bar width (px)", Order = 4, GroupName = "4 GEX Profile")] public int Profile_WidthPx { get; set; }
+		[Range(20, 600)] [Display(Name = "Max bar width per side (px)", Order = 4, GroupName = "4 GEX Profile")] public int Profile_WidthPx { get; set; }
 
 		[Range(6, 24)] [Display(Name = "Label font size", Order = 0, GroupName = "5 Display")]
 		public int LabelFontSize { get; set; }

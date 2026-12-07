@@ -104,13 +104,17 @@ def pull_once(base_url: str, ticker: str) -> dict:
         band_pct = auto_band_pct(all_strikes, spot)
     shown = [s for s in all_strikes if spot and abs(s["strike"] - spot) <= spot * (band_pct or 10) / 100]
 
-    # Flat [strike, net_gex, strike, net_gex, ...] array — deliberately not a JSON array
-    # of objects/pairs so the NT8 side can parse it with a plain comma-split instead of a
-    # real JSON parser (see EdgeGexLabLevels.cs's ParseStrikes).
+    # Flat [strike, call_gex, put_gex, strike, call_gex, put_gex, ...] triplets —
+    # deliberately not a JSON array of objects so the NT8 side can parse it with a plain
+    # comma-split instead of a real JSON parser (see EdgeGexLabLevels.cs's ParseStrikes).
+    # Both signed components (not just net) so NT8 can draw a two-sided diverging bar per
+    # strike (calls one way, puts the other) matching the browser's own GEX BY STRIKE
+    # chart — a single net-sign bar doesn't look anything like it.
     strikes_flat = []
     for row in shown:
         strikes_flat.append(round(row["strike"], 2))
-        strikes_flat.append(round(row["net_gex"], 0))
+        strikes_flat.append(round(row["call_gex"], 0))
+        strikes_flat.append(round(row["put_gex"], 0))
     out = {
         "ticker": d.get("ticker", ticker),
         "as_of": d.get("as_of"),
