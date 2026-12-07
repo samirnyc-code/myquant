@@ -198,6 +198,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 FailedMicroLabelBrush = Brushes.Yellow;
 
                 OnlyLastSetupLiveSession = true;
+                VisibleSetupsThisSession = 2;
 
                 AddPlot(Brushes.Blue, "EMA");
                 AddPlot(Brushes.DarkOrange, "TrendEMA");
@@ -524,19 +525,27 @@ namespace NinjaTrader.NinjaScript.Indicators
         }
 
         // Called from DrawLabel every time any fL1/fL2 (fH1/fH2) label is drawn.
-        // Keeps sessionSetups holding exactly the setups that currently have a
-        // visible label in the session being processed right now: refreshes this
-        // setup's own snapshot in place (same Id), and hides+drops every other
-        // entry so only the newest setup stays visible.
+        // sessionSetups holds, in oldest-to-newest order, the setups that currently
+        // have a visible label in the session being processed right now. An update
+        // to a setup already in the list (walk-forward, fL1->fL2) refreshes its
+        // snapshot in place without changing its recency position; a brand-new
+        // setup is appended as the newest, then anything beyond the last
+        // VisibleSetupsThisSession entries is hidden and dropped.
         private void TrackSessionSetup(Setup s)
         {
-            for (int k = sessionSetups.Count - 1; k >= 0; k--)
-            {
-                if (sessionSetups[k].Id == s.Id) { sessionSetups.RemoveAt(k); continue; }
-                HideSetup(sessionSetups[k]);
-                sessionSetups.RemoveAt(k);
-            }
+            for (int k = 0; k < sessionSetups.Count; k++)
+                if (sessionSetups[k].Id == s.Id)
+                {
+                    sessionSetups[k] = Detach(s);
+                    return;
+                }
+
             sessionSetups.Add(Detach(s));
+            while (sessionSetups.Count > Math.Max(1, VisibleSetupsThisSession))
+            {
+                HideSetup(sessionSetups[0]);
+                sessionSetups.RemoveAt(0);
+            }
         }
 
         // Session just ended -- redraw every setup that was hidden/tracked during
@@ -1163,8 +1172,13 @@ namespace NinjaTrader.NinjaScript.Indicators
         }
 
         [NinjaScriptProperty]
-        [Display(Name = "Only show last setup (this session)", Description = "Chart-declutter only: hides every earlier setup's labels/micro boxes/breakout line in whichever session is still forming (today's live session), keeping just the newest one visible. The moment that session ends, everything hidden during it is redrawn -- a closed/prior session always ends up showing every setup it had. Does not affect alerts or setup detection.", Order = 1, GroupName = "9. Live-session declutter")]
+        [Display(Name = "Only show last N setups (this session)", Description = "Chart-declutter only: hides every earlier setup's labels/micro boxes/breakout line in whichever session is still forming (today's live session), keeping just the N most recent visible (N = the count below). The moment that session ends, everything hidden during it is redrawn -- a closed/prior session always ends up showing every setup it had. Does not affect alerts or setup detection.", Order = 1, GroupName = "9. Live-session declutter")]
         public bool OnlyLastSetupLiveSession { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 20)]
+        [Display(Name = "Visible setups (this session)", Description = "How many of the most recent setups stay visible in the still-forming session when the toggle above is on", Order = 2, GroupName = "9. Live-session declutter")]
+        public int VisibleSetupsThisSession { get; set; }
 
         #endregion
     }
