@@ -25,14 +25,20 @@
 // bottom with a leader line back to the zone when pushed — same idiom as
 // WyckoffVPLevels.cs's DrawLabels (chart-label-no-overlap is a hard rule here).
 //
-// GEX profile: a VP-style histogram anchored at the chart's left edge, one bar per strike
-// from the exporter's "strikes" flat [strike, net_gex, strike, net_gex, ...] array (same
-// anchor-left/bar-width-proportional-to-magnitude idiom as WyckoffVPLevels.cs's volume
-// histogram), green for call-dominated (net_gex >= 0) strikes and red for put-dominated.
+// GEX profile: a VP-style histogram anchored at the chart's RIGHT edge (growing leftward),
+// one bar per strike from the exporter's "strikes" flat [strike, net_gex, strike, net_gex,
+// ...] array, green for call-dominated (net_gex >= 0) strikes and red for put-dominated.
+// The exporter pre-filters which strikes are included to a %-of-spot band (2/5/10%, or
+// auto — same widest-that-fits-under-80-bars algorithm as the web app's own LiveMap.tsx
+// autoRange) so the ladder doesn't massively outnumber what the browser itself shows.
+//
+// Chart-toolbar buttons: 0DTE/+1d/+2d/+3d/+4d/+7d/All (which expiries feed the map),
+// 2%/5%/10% (click again to return to auto), and two master show/hide switches — Levels
+// (the 3 zones) and Bars (the GEX profile) — independent of each level's own Enabled
+// property in the Properties dialog.
 //
 // SCOPE still not built (deferred, per the control-board row): all gamma-flip lines (only
-// the nearest is in the export today), regime/coverage/vol-drift text box, toolbar on/off
-// buttons.
+// the nearest is in the export today), regime/coverage/vol-drift text box.
 //
 // RULE (CLAUDE.md): lives in nt8/ committed. Deploy to Documents\...\Custom\Indicators\ then F5.
 // ⚠ OnRender/SharpDX errors are NOT caught by nt8_compile_check — F5 is the real test.
@@ -46,7 +52,6 @@ using System.Globalization;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
 using System.Xml.Serialization;
 using NinjaTrader.Cbi;
 using NinjaTrader.Gui;
@@ -82,17 +87,26 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private struct ZoneLabel { public float trueY; public float y; public string text; public WMBrush brush; }
 		private readonly List<ZoneLabel> _labels = new List<ZoneLabel>();
 
-		// ---- chart-toolbar expiry/sign controls (writes control_{Ticker}.json; the
-		// exporter reads it next pull and re-queries Edge GEX Lab's /api/map with the
-		// matching expiries=/signed= filter — see scripts/gexlab_edge_export.py) ----
+		// ---- chart-toolbar controls (writes control_{Ticker}.json; the exporter reads it
+		// next pull and re-queries Edge GEX Lab's /api/map with the matching expiries=
+		// filter and pre-filters "strikes" to the chosen %-of-spot band before writing —
+		// see scripts/gexlab_edge_export.py) ----
 		private Chart _chartWindow;
 		private bool _buttonsAdded;
 		private static readonly int?[] DteValues = { 0, 1, 2, 3, 4, 7, null };
 		private static readonly string[] DteLabels = { "0DTE", "+1d", "+2d", "+3d", "+4d", "+7d", "All" };
 		private Button[] _dteButtons;
-		private Button _signedButton;
 		private int? _curMaxDte = null;
-		private bool _curSigned = true;
+
+		private static readonly int[] BandValues = { 2, 5, 10 };
+		private Button[] _bandButtons;
+		private int? _curBandPct = null;  // null = auto (exporter picks, same algorithm as the web app)
+
+		// Master show/hide — independent of the per-level Enabled properties in the
+		// Properties dialog, a quick toolbar kill switch layered on top (same idea as
+		// PATsProfile's "VP = master kill" button).
+		private Button _levelsButton, _barsButton;
+		private bool _levelsVisible = true, _barsVisible = true;
 
 		protected override void OnStateChange()
 		{
@@ -136,7 +150,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 			}
 		}
 
-		// ---- chart-toolbar buttons: which expiries + sign convention feed the export ----
+		// ---- chart-toolbar buttons: which expiries + %-of-spot band feed the export, plus
+		// two quick master show/hide switches ----
 		private void AddButtons()
 		{
 			_chartWindow = Window.GetWindow(ChartControl.Parent) as Chart;
@@ -156,9 +171,22 @@ namespace NinjaTrader.NinjaScript.Indicators
 				_dteButtons[i] = b;
 			}
 
-			_signedButton = new Button { Style = style };
-			_signedButton.Click += SignedButtonClick;
-			_chartWindow.MainMenu.Add(_signedButton);
+			_bandButtons = new Button[BandValues.Length];
+			for (int i = 0; i < BandValues.Length; i++)
+			{
+				var b = new Button { Content = BandValues[i] + "%", Style = style, Tag = i };
+				b.Click += BandButtonClick;
+				_chartWindow.MainMenu.Add(b);
+				_bandButtons[i] = b;
+			}
+
+			_levelsButton = new Button { Content = "Levels", Style = style };
+			_levelsButton.Click += LevelsButtonClick;
+			_chartWindow.MainMenu.Add(_levelsButton);
+
+			_barsButton = new Button { Content = "Bars", Style = style };
+			_barsButton.Click += BarsButtonClick;
+			_chartWindow.MainMenu.Add(_barsButton);
 
 			UpdateButtonVisuals();
 			_buttonsAdded = true;
@@ -169,7 +197,11 @@ namespace NinjaTrader.NinjaScript.Indicators
 			if (_dteButtons != null)
 				foreach (Button b in _dteButtons)
 					if (b != null) { _chartWindow.MainMenu.Remove(b); b.Click -= DteButtonClick; }
-			if (_signedButton != null) { _chartWindow.MainMenu.Remove(_signedButton); _signedButton.Click -= SignedButtonClick; }
+			if (_bandButtons != null)
+				foreach (Button b in _bandButtons)
+					if (b != null) { _chartWindow.MainMenu.Remove(b); b.Click -= BandButtonClick; }
+			if (_levelsButton != null) { _chartWindow.MainMenu.Remove(_levelsButton); _levelsButton.Click -= LevelsButtonClick; }
+			if (_barsButton != null) { _chartWindow.MainMenu.Remove(_barsButton); _barsButton.Click -= BarsButtonClick; }
 		}
 
 		private void DteButtonClick(object sender, RoutedEventArgs e)
@@ -181,10 +213,26 @@ namespace NinjaTrader.NinjaScript.Indicators
 			UpdateButtonVisuals();
 		}
 
-		private void SignedButtonClick(object sender, RoutedEventArgs e)
+		private void BandButtonClick(object sender, RoutedEventArgs e)
 		{
-			_curSigned = !_curSigned;
+			var b = sender as Button;
+			if (b == null) return;
+			int idx = (int)b.Tag;
+			// click the already-active band again to go back to auto
+			_curBandPct = (_curBandPct == BandValues[idx]) ? (int?)null : BandValues[idx];
 			WriteControl();
+			UpdateButtonVisuals();
+		}
+
+		private void LevelsButtonClick(object sender, RoutedEventArgs e)
+		{
+			_levelsVisible = !_levelsVisible;
+			UpdateButtonVisuals();
+		}
+
+		private void BarsButtonClick(object sender, RoutedEventArgs e)
+		{
+			_barsVisible = !_barsVisible;
 			UpdateButtonVisuals();
 		}
 
@@ -192,14 +240,19 @@ namespace NinjaTrader.NinjaScript.Indicators
 		{
 			if (_dteButtons != null)
 				for (int i = 0; i < _dteButtons.Length; i++)
-				{
-					bool active = DteValues[i] == _curMaxDte;
-					_dteButtons[i].Background = active ? System.Windows.Media.Brushes.DodgerBlue : System.Windows.Media.Brushes.Transparent;
-					_dteButtons[i].Foreground = active ? System.Windows.Media.Brushes.White : System.Windows.Media.Brushes.Gray;
-					_dteButtons[i].FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
-				}
-			if (_signedButton != null)
-				_signedButton.Content = _curSigned ? "Calls +/Puts -" : "Unsigned";
+					HighlightToggle(_dteButtons[i], DteValues[i] == _curMaxDte);
+			if (_bandButtons != null)
+				for (int i = 0; i < _bandButtons.Length; i++)
+					HighlightToggle(_bandButtons[i], _curBandPct == BandValues[i]);
+			if (_levelsButton != null) HighlightToggle(_levelsButton, _levelsVisible);
+			if (_barsButton != null) HighlightToggle(_barsButton, _barsVisible);
+		}
+
+		private static void HighlightToggle(Button b, bool active)
+		{
+			b.Background = active ? System.Windows.Media.Brushes.DodgerBlue : System.Windows.Media.Brushes.Transparent;
+			b.Foreground = active ? System.Windows.Media.Brushes.White : System.Windows.Media.Brushes.Gray;
+			b.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
 		}
 
 		// Writes data/gexlab_edge/control_{Ticker}.json next to JsonFilePath. Not atomic
@@ -212,7 +265,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 				string dir = Path.GetDirectoryName(JsonFilePath);
 				string path = Path.Combine(dir, "control_" + Ticker.ToUpperInvariant() + ".json");
 				string json = "{\"max_dte\": " + (_curMaxDte.HasValue ? _curMaxDte.Value.ToString(CultureInfo.InvariantCulture) : "null")
-					+ ", \"signed\": " + (_curSigned ? "true" : "false") + "}";
+					+ ", \"band_pct\": " + (_curBandPct.HasValue ? _curBandPct.Value.ToString(CultureInfo.InvariantCulture) : "null") + "}";
 				File.WriteAllText(path, json);
 			}
 			catch { /* best-effort; next click retries */ }
@@ -320,13 +373,16 @@ namespace NinjaTrader.NinjaScript.Indicators
 				zoneLeft = Math.Max(panelLeft, Math.Min(panelRight, zoneLeft));
 			}
 
-			DrawProfile(chartScale, panelLeft);
+			if (_barsVisible) DrawProfile(chartScale, panelRight);
 
-			_labels.Clear();
-			DrawZone(chartScale, zoneLeft, panelRight, CallWall_Enabled, callWall, CallWall_WidthPoints, CallWall_Color, CallWall_Opacity, CallWall_Label);
-			DrawZone(chartScale, zoneLeft, panelRight, PutWall_Enabled, putWall, PutWall_WidthPoints, PutWall_Color, PutWall_Opacity, PutWall_Label);
-			DrawZone(chartScale, zoneLeft, panelRight, Flip_Enabled, flip, Flip_WidthPoints, Flip_Color, Flip_Opacity, Flip_Label);
-			DrawRightLabels(panelRight);
+			if (_levelsVisible)
+			{
+				_labels.Clear();
+				DrawZone(chartScale, zoneLeft, panelRight, CallWall_Enabled, callWall, CallWall_WidthPoints, CallWall_Color, CallWall_Opacity, CallWall_Label);
+				DrawZone(chartScale, zoneLeft, panelRight, PutWall_Enabled, putWall, PutWall_WidthPoints, PutWall_Color, PutWall_Opacity, PutWall_Label);
+				DrawZone(chartScale, zoneLeft, panelRight, Flip_Enabled, flip, Flip_WidthPoints, Flip_Color, Flip_Opacity, Flip_Label);
+				DrawRightLabels(panelRight);
+			}
 		}
 
 		private void DrawZone(ChartScale chartScale, float left, float right, bool enabled, double? price, double widthPoints, WMBrush brush, int opacityPct, string label)
@@ -394,10 +450,10 @@ namespace NinjaTrader.NinjaScript.Indicators
 		}
 
 		// VP-style histogram: one bar per strike, width proportional to |net_gex| relative to
-		// the largest magnitude on screen, anchored at the chart's left edge (a snapshot
-		// distribution, not time-anchored, so it ignores the ETH-session-start used by the
-		// 3 zones above).
-		private void DrawProfile(ChartScale chartScale, float panelLeft)
+		// the largest magnitude on screen, anchored at the chart's RIGHT edge growing
+		// leftward (a snapshot distribution, not time-anchored, so it ignores the
+		// ETH-session-start used by the 3 zones above).
+		private void DrawProfile(ChartScale chartScale, float panelRight)
 		{
 			if (!Profile_Enabled || strikesFlat.Length < 4) return;
 
@@ -422,7 +478,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 					float y = chartScale.GetYByValue(strike);
 					float w = (float)(Profile_WidthPx * Math.Abs(gex) / maxAbs);
 					var brush = gex >= 0 ? posBrush : negBrush;
-					RenderTarget.FillRectangle(new RectangleF(panelLeft, y - rowH / 2f, w, Math.Max(1f, rowH - 0.5f)), brush);
+					RenderTarget.FillRectangle(new RectangleF(panelRight - w, y - rowH / 2f, w, Math.Max(1f, rowH - 0.5f)), brush);
 				}
 			}
 			finally { posBrush.Dispose(); negBrush.Dispose(); }

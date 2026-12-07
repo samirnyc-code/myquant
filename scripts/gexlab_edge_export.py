@@ -40,16 +40,27 @@ def atomic_write(path: str, text: str) -> None:
 
 def read_control(ticker: str) -> dict:
     """Written by the NT8 indicator's toolbar buttons (max_dte=null means "All" expiries,
-    the same default as if this file never existed; signed defaults to True)."""
+    band_pct=null means auto-pick like the web app does, signed is always True — the
+    Calls+/Puts- vs Unsigned toggle was dropped per user request)."""
     path = control_path(ticker)
     if not os.path.exists(path):
-        return {"max_dte": None, "signed": True}
+        return {"max_dte": None, "band_pct": None}
     try:
         with open(path, "r", encoding="utf-8") as f:
             c = json.load(f)
-        return {"max_dte": c.get("max_dte"), "signed": bool(c.get("signed", True))}
+        return {"max_dte": c.get("max_dte"), "band_pct": c.get("band_pct")}
     except Exception:
-        return {"max_dte": None, "signed": True}
+        return {"max_dte": None, "band_pct": None}
+
+
+# Same algorithm as the web app's own LiveMap.tsx "autoRange": the widest of 10/5/2%
+# that keeps the strike ladder under ~80 bars (web app's non-"present"-mode cap).
+def auto_band_pct(strikes: list[dict], spot: float, cap: int = 80) -> int:
+    for r in (10, 5, 2):
+        n = sum(1 for s in strikes if abs(s["strike"] - spot) <= spot * r / 100)
+        if n <= cap:
+            return r
+    return 2
 
 
 def append_log(row: dict) -> None:
@@ -63,7 +74,7 @@ def append_log(row: dict) -> None:
 
 def pull_once(base_url: str, ticker: str) -> dict:
     control = read_control(ticker)
-    params = {"ticker": ticker, "signed": str(control["signed"]).lower()}
+    params = {"ticker": ticker, "signed": "true"}
 
     if control["max_dte"] is not None:
         exp_resp = requests.get(f"{base_url}/api/expirations", params={"ticker": ticker}, timeout=10)
@@ -77,11 +88,19 @@ def pull_once(base_url: str, ticker: str) -> dict:
     resp.raise_for_status()
     d = resp.json()
     levels = d.get("levels", {})
+    spot = (d.get("spot") or {}).get("price")
+    all_strikes = d.get("strikes", [])
+
+    band_pct = control["band_pct"]
+    if band_pct is None and spot:
+        band_pct = auto_band_pct(all_strikes, spot)
+    shown = [s for s in all_strikes if spot and abs(s["strike"] - spot) <= spot * (band_pct or 10) / 100]
+
     # Flat [strike, net_gex, strike, net_gex, ...] array — deliberately not a JSON array
     # of objects/pairs so the NT8 side can parse it with a plain comma-split instead of a
     # real JSON parser (see EdgeGexLabLevels.cs's ParseStrikes).
     strikes_flat = []
-    for row in d.get("strikes", []):
+    for row in shown:
         strikes_flat.append(round(row["strike"], 2))
         strikes_flat.append(round(row["net_gex"], 0))
     out = {
@@ -89,13 +108,13 @@ def pull_once(base_url: str, ticker: str) -> dict:
         "as_of": d.get("as_of"),
         "pulled_at": datetime.now(timezone.utc).isoformat(),
         "feed_kind": (d.get("feed") or {}).get("kind"),
-        "spot": (d.get("spot") or {}).get("price"),
+        "spot": spot,
         "call_wall": levels.get("call_wall"),
         "put_wall": levels.get("put_wall"),
         "flip": levels.get("nearest_zero_gamma"),
         "regime": levels.get("regime"),
         "max_dte": control["max_dte"],
-        "signed_mode": control["signed"],
+        "band_pct": band_pct,
         "strikes": strikes_flat,
     }
     return out
