@@ -1,0 +1,1097 @@
+#region Using declarations
+using System;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.IO;
+using System.Windows;
+using System.Windows.Media;
+using System.Xml.Serialization;
+using NinjaTrader.Cbi;
+using NinjaTrader.Data;
+using NinjaTrader.Gui;
+using NinjaTrader.Gui.Chart;
+using NinjaTrader.Gui.Tools;
+using NinjaTrader.NinjaScript;
+using NinjaTrader.NinjaScript.DrawingTools;
+#endregion
+
+// EmaFailedL2V3
+// Breakout through the EMA from a local extreme, then a failed Low 1 / failed Low 2
+// (bull) or failed High 1 / failed High 2 (bear).
+//
+// Bull sequence (bear is the mirror image):
+//   1. Extreme   : a bar whose low is the lowest of the last ExtremeLookback bars and is below the EMA.
+//   2. Pullback  : a later bar trades below the previous bar's low. Every following bar that does not
+//                  trade above the pullback bar's high becomes the new pullback bar (inside bars too).
+//   3. fL1       : price trades above the high of the pullback bar. Label goes on the pullback bar.
+//                  An outside pullback bar that traded below the previous low first and then above
+//                  the previous high (live tick order / IBS) is the fL1 inside that bar.
+//                  Can happen before or after the EMA breakout.
+//   4. Breakout  : any bar since the extreme has closed above the EMA (needed before step 5).
+//                  If the second pullback comes before the breakout, the setup is over (no fL2).
+//   5. fL2       : after the fL1, price trades below the previous bar's low again -> ALERT.
+//                  An outside bar that completes the fL1 and also trades below the previous bar's low
+//                  is the fL2 bar itself. If that previous bar is the fL1 bar, only when the fL1
+//                  was completed first (live tick order / IBS on historical bars).
+//                  If the fL2 bar trades below the previous bar's low and then above its high
+//                  (outside bar), the fL2 has already failed inside that bar: setup complete.
+//                  Every bar that does not trade above the fL2 bar's high becomes the new fL2 bar
+//                  (walks forward), inside bars included. Re-alert only when the bar made a lower low.
+//   6. Done      : price trades above the high of the current fL2 bar (optional trigger alert).
+//
+// Micro DB / DT: before an fL1/fL2 (fH1/fH2), two adjacent bars with exactly the same low (bull) /
+// high (bear), where the bar to their left has a lower low (higher high) and the bar to their right
+// has an equal or higher low (equal or lower high), are boxed. This IS counted/read as that signal --
+// labelled "(fL1)"/"(fH1)" or "(fL2)"/"(fH2)" (in parens, yellow by default), matching whichever search
+// found it (fL1: between the extreme and the fL1 bar; fL2: between the fL1 and the fL2 bar) -- NOT the
+// old plain "mDB"/"mDT" text. The real fL1/fL2 (fH1/fH2) label still gets placed separately wherever the
+// normal walk-forward logic ends up, unchanged -- this is an additional, earlier marker at the micro-
+// pattern location, not a replacement for the real one. Every such pair before the label is marked (box
+// one bar wider on each side); the marks follow the label when the fL2 walks forward.
+//
+// A setup is cancelled when price goes beyond the extreme. Once an fL2 has fired, a new
+// ExtremeLookback low starts a fresh setup; the live fL2 keeps walking on its own until it triggers.
+//
+// Countertrend filter (optional, OFF by default): ported from the project's web backtest
+// (lib/emaFailedL2.mjs / boot.ts / route.ts, 2026-12-05/06 research). Gates ONLY the final
+// trigger alert (step 6, "Done" -- the real trade-entry-equivalent event) on whether the setup
+// is countertrend to a second, slower EMA (Trend EMA, default 200-period): long only kept when
+// that EMA is falling, short only when it's rising. The fL1/fL2 setup detection and the "set up"
+// / "walked forward" alerts are completely unaffected either way -- this only decides whether the
+// final trigger is flagged/alerted as a validated, tradeable one. See Triggered() below.
+//
+// Clean failed/invalidated setup labels (optional, OFF by default): when a setup never
+// reaches step 6 (invalidated by price, timed out via MaxSetupBars, or ended by a second
+// pullback before any EMA breakout), its fL1/fH1 or fL2/fH2 label is removed -- UNLESS that
+// label currently has a micro DB/DT box, in which case the label is recolored yellow instead
+// of removed (a micro pattern on a failed setup is itself worth flagging). See
+// HandleFailedSetup() below. Independent of the countertrend filter above.
+
+namespace NinjaTrader.NinjaScript.Indicators
+{
+    public class EmaFailedL2V3 : Indicator
+    {
+        private const int Idle    = 0;
+        private const int SeekPb  = 1; // waiting for the first pullback bar
+        private const int Pb1     = 2; // pullback bar found, waiting for price to go above it (fL1)
+        private const int SeekL2  = 3; // fL1 done, waiting for the next pullback bar
+        private const int Signal2 = 4; // fL2 live, walks forward until price goes above it
+        private const int Done    = 5;
+
+        private class Setup
+        {
+            public int    Dir;              // +1 bull (failed lows), -1 bear (failed highs)
+            public int    Phase;
+            public int    Id;
+            public int    ExtIdx;
+            public double ExtPrice;
+            public bool   Crossed;
+            public int    PbIdx;
+            public System.Collections.Generic.List<string> MicroTags;   // draw tags of the mDB/mDT marks
+            public int    Fl1TrigIdx;
+            public int    LastAlertBar = -1;
+            // Separate per-label flags, NOT one sticky bool: the "2" label walks
+            // forward and MarkMicro re-scans fresh (clearing its own old boxes)
+            // on every redraw, so whether a micro box exists at the CURRENT fL2
+            // position can change bar to bar. A single sticky flag would wrongly
+            // stay true forever after any one walk-step that happened to have a
+            // micro pair, even once the label has moved past it.
+            public bool   HasMicroFl1;
+            public bool   HasMicroFl2;
+            public int    Fl1LabelIdx = -1;   // bar idx the "1" label is currently drawn at, -1 = not drawn
+            public int    Fl2LabelIdx = -1;   // bar idx the "2" label is currently drawn at, -1 = not drawn
+        }
+
+        private EMA    ema;
+        private EMA    emaTrend;
+        private Setup  bull;
+        private Setup  bear;
+        private System.Collections.Generic.List<Setup> detached;   // live fL2s handed over when a new setup started
+        private int    setupCounter;
+        private int    lastProcessed;
+        private double eps;
+        private string soundPath;
+
+        // live order tracking for the forming bar: did it trade below the previous low
+        // before it traded above the previous high?
+        private int    obBar = -1;
+        private bool   obLowBroke;
+        private bool   obHighBroke;
+        private bool   obLowFirst;
+        private SimpleFont labelFont;
+        private Brush      stripeDoneBrush;
+        private Brush      stripeLiveBrush;
+        private Series<double> signal;
+
+        protected override void OnStateChange()
+        {
+            if (State == State.SetDefaults)
+            {
+                Name                     = "EmaFailedL2V3";
+                Description              = "EMA breakout from a local extreme, then failed Low 1 / failed Low 2 (and the bear mirror)";
+                Calculate                = Calculate.OnPriceChange;
+                IsOverlay                = true;
+                DisplayInDataBox         = true;
+                DrawOnPricePanel         = true;
+                PaintPriceMarkers        = false;
+                IsSuspendedWhileInactive = false;   // keep alerting when the chart tab is hidden
+
+                ExtremeLookback     = 10;
+                EmaPeriod           = 20;
+                BreakoutCloseAbr    = 0;
+                AbrPeriod           = 8;
+                MaxSetupBars        = 30;
+                ShowBull            = true;
+                ShowBear            = true;
+                ShowFl1             = true;
+
+                AlertOnFl2          = true;
+                AlertOnWalk         = true;
+                AlertOnTrigger      = false;
+                AlertSound          = "Alert2.wav";
+
+                LabelTextBrush      = Brushes.Black;
+                LabelOutlineBrush   = Brushes.SlateBlue;
+                LabelFillBrush      = Brushes.White;
+                Label2FillBrush     = Brushes.White;
+                LabelFillOpacity    = 100;
+                LabelFontSize       = 12;
+                LabelOffset         = 18;
+
+                ShowBreakoutLine    = true;
+                BullLineBrush       = Brushes.ForestGreen;
+                BearLineBrush       = Brushes.Red;
+                BreakoutLineWidth   = 3;
+
+                ShowMicro           = true;
+                ShowMicroLabel      = true;
+                MicroTolTicks       = 0;
+                MicroBoxTicks       = 6;
+                MicroFillBrush      = Brushes.Yellow;
+                MicroTextBrush      = Brushes.Yellow;
+                MicroOpacity        = 70;
+                MicroLabelOffset    = 45;
+
+                ShowOutsideStripe   = true;
+                StripeDoneBrush     = Brushes.Gold;
+                StripeLiveBrush     = Brushes.DarkOrange;
+                StripeWidth         = 8;
+                StripeOpacity       = 50;
+
+                TrendFilterOn       = false;
+                TrendEmaPeriod      = 200;
+                TrendSlopeLookback  = 10;
+                ShowTrendMarker     = true;
+
+                CleanFailedLabels     = false;
+                FailedMicroLabelBrush = Brushes.Yellow;
+
+                AddPlot(Brushes.Blue, "EMA");
+                AddPlot(Brushes.DarkOrange, "TrendEMA");
+            }
+            else if (State == State.DataLoaded)
+            {
+                ema           = EMA(EmaPeriod);
+                emaTrend      = EMA(TrendEmaPeriod);
+                signal        = new Series<double>(this);
+                bull          = new Setup { Dir = 1,  Phase = Idle };
+                bear          = new Setup { Dir = -1, Phase = Idle };
+                detached      = new System.Collections.Generic.List<Setup>();
+                setupCounter  = 0;
+                lastProcessed = -1;
+                eps           = TickSize * 0.5;
+                soundPath     = Path.Combine(NinjaTrader.Core.Globals.InstallDir, "sounds", AlertSound ?? string.Empty);
+                labelFont     = new SimpleFont("Arial", LabelFontSize) { Bold = true };
+                stripeDoneBrush = Faded(StripeDoneBrush);
+                stripeLiveBrush = Faded(StripeLiveBrush);
+            }
+        }
+
+        protected override void OnBarUpdate()
+        {
+            Values[0][0] = ema[0];
+            Values[1][0] = emaTrend[0];
+
+            if (Calculate == Calculate.OnBarClose)
+            {
+                signal[0] = 0;
+                ProcessClosedBar(CurrentBar);
+                return;
+            }
+
+            // OnPriceChange / OnEachTick: the bar logic runs once on each completed bar,
+            // and the fL2 alert can fire on the tick that trades through the previous bar.
+            if (IsFirstTickOfBar)
+            {
+                signal[0] = 0;
+                ProcessClosedBar(CurrentBar - 1);
+            }
+
+            if (State == State.Realtime && CurrentBar > ExtremeLookback)
+            {
+                TrackBreakOrder();
+                foreach (Setup t in detached)
+                    if ((t.Dir > 0 && ShowBull) || (t.Dir < 0 && ShowBear))
+                        CheckIntrabar(t, CurrentBar);
+                if (ShowBull) CheckIntrabar(bull, CurrentBar);
+                if (ShowBear) CheckIntrabar(bear, CurrentBar);
+            }
+        }
+
+        // ---------- bar-by-bar state machine ----------
+
+        private void ProcessClosedBar(int i)
+        {
+            if (i <= lastProcessed || i < ExtremeLookback)
+                return;
+            lastProcessed = i;
+
+            ProcessDetached(i);              // before the main setups, so a fresh detach is not stepped twice
+            if (ShowBull) Step(bull, i);
+            if (ShowBear) Step(bear, i);
+        }
+
+        private void Step(Setup s, int i)
+        {
+            int d = s.Dir;
+
+            // price went beyond the extreme -> the setup is void. It never
+            // reached step 6 (Triggered), so this is a FAILED setup for the
+            // CleanFailedLabels feature -- handle it before any same-bar
+            // restart check below can reset the setup's label-tracking fields.
+            if (IsActive(s) && Beyond(PbSide(i, d), s.ExtPrice, d))
+            {
+                s.Phase = Idle;
+                HandleFailedSetup(s);
+            }
+
+            // setup took too long to reach the fL2 -- also a failed (never
+            // triggered) setup.
+            if (MaxSetupBars > 0 && (s.Phase == SeekPb || s.Phase == Pb1 || s.Phase == SeekL2)
+                && i - s.ExtIdx > MaxSetupBars)
+            {
+                s.Phase = Idle;
+                HandleFailedSetup(s);
+            }
+
+            // a new local extreme starts a new setup (only once the current one has produced its fL2).
+            // A live fL2 is handed over to the detached list so it keeps walking until it triggers.
+            if ((s.Phase == Idle || s.Phase == Signal2 || s.Phase == Done) && IsExtreme(i, d))
+            {
+                if (s.Phase == Signal2)
+                {
+                    Setup live = Detach(s);
+                    StepDetached(live, i);
+                    if (live.Phase == Signal2)
+                        detached.Add(live);
+                }
+                Start(s, i);
+                return;
+            }
+
+            if (s.Phase == Idle || s.Phase == Done)
+                return;
+
+            bool crossedBefore = s.Crossed;
+
+            switch (s.Phase)
+            {
+                case SeekPb:
+                    if (i > s.ExtIdx && PullbackBar(i, d))
+                    {
+                        s.PbIdx = i;
+                        s.Phase = Pb1;
+                        InBarFl1(s, i);
+                    }
+                    break;
+
+                case Pb1:
+                    if (Failed(i, s.PbIdx, d))
+                    {
+                        if (ShowFl1)
+                            DrawLabel(s, "1", s.PbIdx);
+                        s.Fl1TrigIdx = i;
+                        s.Phase      = SeekL2;
+
+                        // outside bar: the same bar that completes the fL1 also trades through
+                        // the previous bar, so it can be the second pullback as well.
+                        //  - previous bar is a later bar than the fL1 bar: yes
+                        //  - previous bar IS the fL1 bar: only if the fL1 was completed first
+                        //    (live tick order / IBS). If it traded through the fL1 bar's low
+                        //    first, that was still the first pullback going deeper.
+                        if (PullbackBar(i, d))
+                        {
+                            if (i - 1 > s.PbIdx)
+                                SecondPullback(s, i, crossedBefore);
+                            else if (!PullbackFirst(i, d))
+                                SecondPullback(s, i, crossedBefore);   // draws its own stripe
+                            else
+                                DrawStripe(s, i, true);
+                        }
+                    }
+                    else
+                    {
+                        // not failed: this bar becomes the new pullback bar (walk forward),
+                        // whether it pushed further or was an inside bar
+                        s.PbIdx = i;
+                        if (PullbackBar(i, d))
+                            InBarFl1(s, i);
+                    }
+                    break;
+
+                case SeekL2:
+                    if (i > s.Fl1TrigIdx && PullbackBar(i, d))
+                        SecondPullback(s, i, crossedBefore);
+                    break;
+
+                case Signal2:
+                    SignalStep(s, i);
+                    break;
+            }
+
+            if (!s.Crossed && ClosedBeyondEma(i, d))
+            {
+                s.Crossed = true;
+                if (s.Phase != Done && s.Phase != Idle)
+                    DrawBreakout(s, i);
+            }
+        }
+
+        private void SecondPullback(Setup s, int i, bool crossedBefore)
+        {
+            s.PbIdx = i;
+            if (!crossedBefore)
+            {
+                s.Phase = Done;                          // second pullback came before any EMA breakout: setup over
+                HandleFailedSetup(s);                    // never triggered -- only fL1 exists at this point (if any)
+                return;
+            }
+            s.Phase = Signal2;
+            DrawLabel(s, "2", i);
+            signal[CurrentBar - i] = s.Dir;
+            if (AlertOnFl2)
+                FireAlert(s, i, "set up");
+
+            // outside bar: traded below the previous bar's low first, then above its high
+            // -> the fL2 failed inside this same bar, so it is complete
+            if (Failed(i, i - 1, s.Dir))
+            {
+                bool done = PullbackFirst(i, s.Dir);
+                DrawStripe(s, i, done);
+                if (done)
+                    Triggered(s, i);
+            }
+        }
+
+        // racing stripe through an outside bar where the break-order rule was applied:
+        // first colour  = pullback side broke first (fL2 failed inside the bar, or just a deeper fL1 pullback)
+        // second colour = other side broke first (bar is the live fL2 signal bar)
+        private void DrawStripe(Setup s, int i, bool done)
+        {
+            if (!ShowOutsideStripe)
+                return;
+            double pad = 2 * TickSize;
+            Draw.Line(this, "EFL2_ob_" + s.Dir + "_" + i, false,
+                      CurrentBar - i, High.GetValueAt(i) + pad,
+                      CurrentBar - i, Low.GetValueAt(i) - pad,
+                      done ? stripeDoneBrush : stripeLiveBrush,
+                      DashStyleHelper.Solid, StripeWidth);
+        }
+
+        // Countertrend gate applied HERE (and only here) -- at the moment price
+        // actually takes out the fL2/fH2 bar, i.e. the real trade-entry-equivalent
+        // event (see the header's step 6, "Done"). This is exactly where the web
+        // backtest's entries[] array is built from (lib/emaFailedL2.mjs), and
+        // s.PbIdx at THIS point is the FINAL signal bar (it can walk forward
+        // before triggering), matching the backtest's signalIdx exactly. The
+        // earlier "set up" (AlertOnFl2) and "walked forward" (AlertOnWalk) alerts
+        // are NOT gated -- they describe the setup existing, not trade eligibility,
+        // the same display-fidelity-vs-tradable distinction this project uses
+        // throughout (see lib/emaFailedL2.mjs's own header comment).
+        private void Triggered(Setup s, int i)
+        {
+            s.Phase = Done;
+            bool keep = !TrendFilterOn || IsCountertrend(s.Dir, s.PbIdx);
+            if (ShowTrendMarker && TrendFilterOn)
+                DrawTrendMarker(s, i, keep);
+            if (AlertOnTrigger && State == State.Realtime && keep)
+                Alert("EFL2_trig_" + s.Dir + "_" + i, Priority.Medium,
+                      string.Format("{0} {1} triggered", Instrument.MasterInstrument.Name, Fl2Name(s.Dir)),
+                      soundPath, 0, Brushes.Black, s.Dir > 0 ? Brushes.LimeGreen : Brushes.Red);
+        }
+
+        // Marks the triggered bar CT (lime) when countertrend to the Trend EMA
+        // (the validated, kept case) or WT (gray) when with-trend (the case the
+        // filter would exclude). Purely visual -- drawn regardless of AlertOnTrigger,
+        // so a discretionary trader with alerts off can still see it on the chart.
+        private void DrawTrendMarker(Setup s, int i, bool keep)
+        {
+            double px  = PbSide(i, s.Dir);
+            double pad = 3 * TickSize;
+            double y   = s.Dir > 0 ? px - pad : px + pad;
+            Draw.Text(this, "EFL2_trend_" + s.Dir + "_" + i, false, keep ? "CT" : "WT",
+                      CurrentBar - i, y, 0,
+                      keep ? Brushes.Lime : Brushes.Gray, labelFont, TextAlignment.Center,
+                      Brushes.Transparent, Brushes.Transparent, 0);
+        }
+
+        // Called whenever a setup ends WITHOUT ever reaching step 6 (Triggered)
+        // -- invalidated by price, timed out (MaxSetupBars), or ended by a
+        // second pullback before any EMA breakout. Only active when
+        // CleanFailedLabels is on (default off -- this changes what stays on
+        // the chart, so it's opt-in like every other filter in this project).
+        //
+        // Checks whichever label this setup actually has AT THE POINT OF
+        // FAILURE (fL2 if it got that far, else fL1) and its OWN micro flag
+        // (HasMicroFl2 / HasMicroFl1 respectively -- never a combined flag,
+        // see the Setup class comment). If that label currently has a micro
+        // DB/DT box, the label is RECOLORED yellow (FailedMicroLabelBrush)
+        // instead of removed -- the micro pattern on a failed setup is itself
+        // a diagnostic signal worth keeping visible, not hiding. Otherwise the
+        // label (and any of its micro boxes) is removed outright.
+        private void HandleFailedSetup(Setup s)
+        {
+            if (!CleanFailedLabels)
+                return;
+            if (s.Fl2LabelIdx >= 0)
+            {
+                if (s.HasMicroFl2)
+                    DrawLabel(s, "2", s.Fl2LabelIdx, FailedMicroLabelBrush);
+                else
+                    RemoveSetupLabels(s);
+            }
+            else if (s.Fl1LabelIdx >= 0)
+            {
+                if (s.HasMicroFl1)
+                    DrawLabel(s, "1", s.Fl1LabelIdx, FailedMicroLabelBrush);
+                else
+                    RemoveSetupLabels(s);
+            }
+            // neither label exists yet (failed before any pullback bar was even
+            // found) -- nothing to clean up or recolor.
+        }
+
+        // Removes the fL1/fH1 and fL2/fH2 label draw objects for this setup
+        // (RemoveDrawObject on a tag that doesn't exist is a no-op, same
+        // assumption MarkMicro's own cleanup above already relies on) plus
+        // every micro DB/DT box ever recorded for it, so a deleted label never
+        // leaves an orphaned micro box pointing at empty space.
+        private void RemoveSetupLabels(Setup s)
+        {
+            RemoveDrawObject("EFL2_" + (s.Dir > 0 ? "fL1" : "fH1") + "_" + s.Id);
+            RemoveDrawObject("EFL2_" + (s.Dir > 0 ? "fL2" : "fH2") + "_" + s.Id);
+            if (s.MicroTags != null)
+                foreach (string tag in s.MicroTags)
+                {
+                    RemoveDrawObject(tag);
+                    RemoveDrawObject(tag + "_box");
+                }
+        }
+
+        private void TrackBreakOrder()
+        {
+            if (CurrentBar != obBar)
+            {
+                obBar       = CurrentBar;
+                obLowBroke  = false;
+                obHighBroke = false;
+                obLowFirst  = false;
+            }
+            if (!obLowBroke && Low[0] < Low[1] - eps)
+            {
+                obLowBroke = true;
+                obLowFirst = !obHighBroke;
+            }
+            if (!obHighBroke && High[0] > High[1] + eps)
+                obHighBroke = true;
+        }
+
+        // for an outside bar: was the pullback side (low for bull, high for bear) broken first?
+        // Live: from the recorded tick order. Historical: from the IBS
+        // (close in the upper half -> traded below the prior bar first, otherwise above it first).
+        private bool PullbackFirst(int i, int d)
+        {
+            bool lowFirst;
+            if (i == obBar && obLowBroke && obHighBroke)
+                lowFirst = obLowFirst;
+            else
+            {
+                double h = High.GetValueAt(i), l = Low.GetValueAt(i);
+                double ibs = h > l ? (Close.GetValueAt(i) - l) / (h - l) : 0.5;
+                lowFirst = ibs > 0.5;
+            }
+            return d > 0 ? lowFirst : !lowFirst;
+        }
+
+        // outside pullback bar: traded below the previous bar's low first, then above its high
+        // -> the L1 failed inside this bar: fL1 on this bar
+        private void InBarFl1(Setup s, int i)
+        {
+            if (!Failed(i, i - 1, s.Dir))
+                return;
+            bool pbFirst = PullbackFirst(i, s.Dir);
+            DrawStripe(s, i, pbFirst);
+            if (!pbFirst)
+                return;                                  // high came first: bar is just the pullback bar
+            if (ShowFl1)
+                DrawLabel(s, "1", i);
+            s.Fl1TrigIdx = i;
+            s.Phase      = SeekL2;
+        }
+
+        // live fL2: trigger when price goes beyond the signal bar, otherwise walk forward
+        private void SignalStep(Setup s, int i)
+        {
+            int d = s.Dir;
+            if (Failed(i, s.PbIdx, d))
+            {
+                Triggered(s, i);
+                return;
+            }
+            // not triggered: this bar becomes the new signal bar (walk forward),
+            // whether it pushed further (new low/high) or was an inside bar
+            bool pushed = PullbackBar(i, d);
+            s.PbIdx = i;
+            DrawLabel(s, "2", i);
+            signal[CurrentBar - i] = d;
+            if (pushed && AlertOnFl2 && AlertOnWalk)
+                FireAlert(s, i, "walked forward");
+        }
+
+        private Setup Detach(Setup s)
+        {
+            return new Setup
+            {
+                Dir = s.Dir, Phase = s.Phase, Id = s.Id, ExtIdx = s.ExtIdx, ExtPrice = s.ExtPrice,
+                Crossed = s.Crossed, PbIdx = s.PbIdx, MicroTags = s.MicroTags, Fl1TrigIdx = s.Fl1TrigIdx, LastAlertBar = s.LastAlertBar,
+                HasMicroFl1 = s.HasMicroFl1, HasMicroFl2 = s.HasMicroFl2, Fl1LabelIdx = s.Fl1LabelIdx, Fl2LabelIdx = s.Fl2LabelIdx
+            };
+        }
+
+        // a detached live fL2 only walks / triggers; it is dropped once triggered or if price
+        // goes beyond its extreme
+        private void StepDetached(Setup t, int i)
+        {
+            if (Beyond(PbSide(i, t.Dir), t.ExtPrice, t.Dir))
+            {
+                t.Phase = Idle;
+                HandleFailedSetup(t);   // detached live fL2 invalidated without ever triggering
+                return;
+            }
+            SignalStep(t, i);
+        }
+
+        private void ProcessDetached(int i)
+        {
+            for (int k = detached.Count - 1; k >= 0; k--)
+            {
+                Setup t = detached[k];
+                if ((t.Dir > 0 && !ShowBull) || (t.Dir < 0 && !ShowBear))
+                    continue;
+                StepDetached(t, i);
+                if (t.Phase != Signal2)
+                    detached.RemoveAt(k);
+            }
+        }
+
+        private void Start(Setup s, int i)
+        {
+            s.Id       = ++setupCounter;
+            s.ExtIdx   = i;
+            s.ExtPrice = PbSide(i, s.Dir);
+            s.Crossed  = ClosedBeyondEma(i, s.Dir);
+            s.Phase    = SeekPb;
+            s.HasMicroFl1 = false;     // fresh cycle -- don't carry over the previous setup's label state
+            s.HasMicroFl2 = false;
+            s.Fl1LabelIdx = -1;
+            s.Fl2LabelIdx = -1;
+            if (s.Crossed)
+                DrawBreakout(s, i);
+        }
+
+        // line from the extreme to the close of the bar that broke out through the EMA
+        private void DrawBreakout(Setup s, int i)
+        {
+            if (!ShowBreakoutLine)
+                return;
+            Draw.Line(this, "EFL2_bo_" + s.Id, false,
+                      CurrentBar - s.ExtIdx, s.ExtPrice,
+                      CurrentBar - i, Close.GetValueAt(i),
+                      s.Dir > 0 ? BullLineBrush : BearLineBrush,
+                      DashStyleHelper.Solid, BreakoutLineWidth);
+        }
+
+        // the forming bar has just traded through the previous bar -> alert immediately
+        private void CheckIntrabar(Setup s, int c)
+        {
+            if (!AlertOnFl2)
+                return;
+
+            int d = s.Dir;
+
+            // outside bar forming: completes the fL1 and trades through the previous bar
+            if (s.Phase == Pb1 && s.Crossed && Failed(c, s.PbIdx, d) && PullbackBar(c, d)
+                && (c - 1 > s.PbIdx || !PullbackFirst(c, d))
+                && !Beyond(PbSide(c, d), s.ExtPrice, d))
+            {
+                FireAlert(s, c, "set up");
+                return;
+            }
+
+            bool waiting = (s.Phase == SeekL2 && s.Crossed) || (s.Phase == Signal2 && AlertOnWalk);
+            if (!waiting)
+                return;
+
+            if (s.Phase == SeekL2 && MaxSetupBars > 0 && c - s.ExtIdx > MaxSetupBars)
+                return;
+            if (Beyond(PbSide(c, d), s.ExtPrice, d))
+                return;
+            if (s.Phase == Signal2 && Failed(c, s.PbIdx, d))
+                return;
+
+            if (PullbackBar(c, d))
+                FireAlert(s, c, s.Phase == Signal2 ? "walked forward" : "set up");
+        }
+
+        // ---------- helpers (d = +1 bull, -1 bear) ----------
+
+        private bool IsActive(Setup s)
+        {
+            return s.Phase == SeekPb || s.Phase == Pb1 || s.Phase == SeekL2 || s.Phase == Signal2;
+        }
+
+        // the side of the bar that the pullback pushes: low for bull, high for bear
+        private double PbSide(int i, int d)  { return d > 0 ? Low.GetValueAt(i)  : High.GetValueAt(i); }
+        // the other side: high for bull, low for bear
+        private double OppSide(int i, int d) { return d > 0 ? High.GetValueAt(i) : Low.GetValueAt(i); }
+
+        // a is further in the pullback direction than b (lower for bull, higher for bear)
+        private bool Beyond(double a, double b, int d)
+        {
+            return d > 0 ? a < b - eps : a > b + eps;
+        }
+
+        // bar i trades below the previous bar's low (bull) / above its high (bear)
+        private bool PullbackBar(int i, int d)
+        {
+            return Beyond(PbSide(i, d), PbSide(i - 1, d), d);
+        }
+
+        // bar i trades above the high of bar j (bull) / below its low (bear)
+        private bool Failed(int i, int j, int d)
+        {
+            return Beyond(OppSide(j, d), OppSide(i, d), d);
+        }
+
+        private bool IsExtreme(int i, int d)
+        {
+            double p = PbSide(i, d);
+            double e = ema.Value.GetValueAt(i);
+            if (d > 0 ? p >= e : p <= e)
+                return false;                       // extreme must be beyond the EMA
+
+            for (int k = 1; k < ExtremeLookback; k++)
+                if (Beyond(PbSide(i - k, d), p, d))
+                    return false;
+            return true;
+        }
+
+        private bool ClosedBeyondEma(int i, int d)
+        {
+            double c = Close.GetValueAt(i);
+            double e = ema.Value.GetValueAt(i);
+            double m = BreakoutCloseAbr > 0 ? BreakoutCloseAbr * AvgBarRange(i) : 0;
+            return d > 0 ? c > e + m + eps * 0.01 : c < e - m - eps * 0.01;
+        }
+
+        // Countertrend-to-EMA200 gate (ported from the project's web backtest,
+        // lib/emaFailedL2.mjs DEFAULT_EFL2_BRACKET.trendFilterOn / route.ts /
+        // boot.ts, 2026-12-05/06 research). A setup is countertrend when its
+        // direction opposes the TrendEmaPeriod EMA's slope over the last
+        // TrendSlopeLookback bars: long only when the EMA is falling, short only
+        // when it's rising. signalIdx must be the FINAL signal bar at the moment
+        // of trigger (s.PbIdx read from Triggered(), not frozen earlier -- the
+        // signal bar can walk forward before it triggers). Insufficient history
+        // (signalIdx < TrendSlopeLookback) is treated as NOT countertrend
+        // (excluded), matching the backtest's slope=0 fallback.
+        private bool IsCountertrend(int d, int signalIdx)
+        {
+            if (signalIdx < TrendSlopeLookback)
+                return false;
+            double slope = emaTrend.Value.GetValueAt(signalIdx) - emaTrend.Value.GetValueAt(signalIdx - TrendSlopeLookback);
+            return d > 0 ? slope < 0 : slope > 0;
+        }
+
+        // average high-low range of the AbrPeriod bars before bar i (bar i itself excluded,
+        // so a big breakout bar does not raise its own threshold)
+        private double AvgBarRange(int i)
+        {
+            int n = Math.Min(AbrPeriod, i);
+            if (n <= 0)
+                return 0;
+            double sum = 0;
+            for (int k = 1; k <= n; k++)
+                sum += High.GetValueAt(i - k) - Low.GetValueAt(i - k);
+            return sum / n;
+        }
+
+        private Brush Faded(Brush b)
+        {
+            Brush c = (b ?? Brushes.Gold).Clone();
+            c.Opacity = StripeOpacity / 100.0;
+            c.Freeze();
+            return c;
+        }
+
+        private string Fl2Name(int d) { return d > 0 ? "fL2" : "fH2"; }
+
+        // textBrushOverride: used by HandleFailedSetup to recolor an existing
+        // label yellow (failed setup that has a micro DB/DT) by redrawing it
+        // at its already-recorded index -- same draw tag, so it replaces the
+        // old-colored label in place rather than adding a second one.
+        private void DrawLabel(Setup s, string n, int idx, Brush textBrushOverride = null)
+        {
+            string text = (s.Dir > 0 ? "fL" : "fH") + n;
+            if (n == "1") s.Fl1LabelIdx = idx; else s.Fl2LabelIdx = idx;
+            Draw.Text(this, "EFL2_" + text + "_" + s.Id, false, text,
+                      CurrentBar - idx, PbSide(idx, s.Dir),
+                      s.Dir > 0 ? -LabelOffset : LabelOffset,
+                      textBrushOverride ?? LabelTextBrush, labelFont, TextAlignment.Center,
+                      LabelOutlineBrush, n == "1" ? LabelFillBrush : Label2FillBrush, LabelFillOpacity);
+            MarkMicro(s, n, idx);
+        }
+
+        // micro double bottom / top before the fL1/fL2 bar idx: two adjacent bars with the same low
+        // (bull) / high (bear); the bar left of them has a lower low (higher high), the bar right of
+        // them an equal or higher low (equal or lower high). All such pairs are marked.
+        // Redrawn on every call, so the marks move or disappear when the fL2 walks forward.
+        private void MarkMicro(Setup s, string n, int idx)
+        {
+            // Reset BEFORE the ShowMicro early-return and BEFORE the rescan below,
+            // so this always reflects "is there a micro box at the position just
+            // drawn" fresh each call -- never a stale true from an earlier walk
+            // step, and correctly false if the user has ShowMicro turned off.
+            if (n == "1") s.HasMicroFl1 = false; else s.HasMicroFl2 = false;
+            if (!ShowMicro)
+                return;
+            int    d      = s.Dir;
+            string prefix = "EFL2_mic_" + (d > 0 ? "B" : "T") + "_" + s.Id + "_" + n + "_";
+
+            if (s.MicroTags == null)
+                s.MicroTags = new System.Collections.Generic.List<string>();
+            for (int t = s.MicroTags.Count - 1; t >= 0; t--)
+                if (s.MicroTags[t].StartsWith(prefix))
+                {
+                    RemoveDrawObject(s.MicroTags[t]);
+                    RemoveDrawObject(s.MicroTags[t] + "_box");
+                    s.MicroTags.RemoveAt(t);
+                }
+
+            int    start = n == "1" ? s.ExtIdx : s.Fl1TrigIdx;   // left neighbour may be the extreme bar itself
+            double tol   = MicroTolTicks * TickSize + eps * 0.01;
+
+            for (int k = idx - 1; k - 2 >= start && k - 2 >= 0; k--)   // pair = bars k-1, k ; right neighbour k+1 <= idx
+            {
+                double a = PbSide(k - 1, d), b = PbSide(k, d);
+                if (Math.Abs(a - b) > tol)
+                    continue;
+                double p = d > 0 ? Math.Min(a, b) : Math.Max(a, b);
+                if (!Beyond(PbSide(k - 2, d), p, d))                  // left: lower low / higher high
+                    continue;
+                if (Beyond(PbSide(k + 1, d), p - d * MicroTolTicks * TickSize, d))   // right: equal or higher / lower
+                    continue;
+
+                string tag = prefix + k;
+                s.MicroTags.Add(tag);
+                if (n == "1") s.HasMicroFl1 = true; else s.HasMicroFl2 = true;
+                Draw.Rectangle(this, tag + "_box", false,
+                               CurrentBar - (k - 2), p,                // one bar left of the pair
+                               CurrentBar - (k + 1), p + d * MicroBoxTicks * TickSize,   // one bar right of the pair
+                               Brushes.Transparent, MicroFillBrush, MicroOpacity);
+                // Labeled by WHICH search found it (n = "1" between the extreme
+                // and fL1, "2" between fL1 and fL2) using the same fL/fH + n
+                // naming as the real labels, in parens -- e.g. "(fH2)" -- since
+                // this micro DB/DT pair IS being counted/read as that signal,
+                // not just decoration. The real fL1/fL2 (or fH1/fH2) label
+                // still gets placed separately wherever the normal walk-forward
+                // logic ends up (unchanged) -- this is a second, earlier marker
+                // at the micro-pattern location, not a replacement for it.
+                if (ShowMicroLabel)
+                    Draw.Text(this, tag, false, "(" + (d > 0 ? "fL" : "fH") + n + ")",
+                              CurrentBar - k, p, d > 0 ? -MicroLabelOffset : MicroLabelOffset,
+                              MicroTextBrush, labelFont, TextAlignment.Center,
+                              Brushes.Goldenrod, MicroFillBrush, 100);
+            }
+        }
+
+        private void FireAlert(Setup s, int idx, string what)
+        {
+            if (State != State.Realtime || s.LastAlertBar == idx)
+                return;
+            s.LastAlertBar = idx;
+            Alert("EFL2_" + s.Dir + "_" + idx, Priority.High,
+                  string.Format("{0} {1} {2} @ {3}", Instrument.MasterInstrument.Name, Fl2Name(s.Dir), what,
+                                Instrument.MasterInstrument.FormatPrice(Close[0])),
+                  soundPath, 0, Brushes.Black, s.Dir > 0 ? Brushes.LimeGreen : Brushes.Red);
+        }
+
+        #region Properties
+
+        [Browsable(false)]
+        [XmlIgnore]
+        public Series<double> Signal   // +1 on a bull fL2 bar, -1 on a bear fH2 bar, else 0
+        {
+            get { return signal; }
+        }
+
+        [NinjaScriptProperty]
+        [Range(2, int.MaxValue)]
+        [Display(Name = "Extreme lookback (bars)", Description = "The extreme must be the lowest low (bull) / highest high (bear) of this many bars, itself included", Order = 1, GroupName = "1. Setup")]
+        public int ExtremeLookback { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "EMA period", Order = 2, GroupName = "1. Setup")]
+        public int EmaPeriod { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0, double.MaxValue)]
+        [Display(Name = "Breakout close beyond EMA (x avg bar range)", Description = "The breakout bar must close this many average bar ranges beyond the EMA. 0 = any close on the other side", Order = 3, GroupName = "1. Setup")]
+        public double BreakoutCloseAbr { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Avg bar range period", Description = "Number of bars before the breakout bar used for the average bar range (high - low)", Order = 4, GroupName = "1. Setup")]
+        public int AbrPeriod { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0, int.MaxValue)]
+        [Display(Name = "Max bars extreme to fL2", Description = "Drop the setup if no fL2 within this many bars of the extreme. 0 = off", Order = 5, GroupName = "1. Setup")]
+        public int MaxSetupBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Bull setups (fL1 / fL2)", Order = 6, GroupName = "1. Setup")]
+        public bool ShowBull { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Bear setups (fH1 / fH2)", Order = 7, GroupName = "1. Setup")]
+        public bool ShowBear { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Show fL1 / fH1 labels", Order = 8, GroupName = "1. Setup")]
+        public bool ShowFl1 { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Alert on fL2 / fH2", Order = 1, GroupName = "2. Alerts")]
+        public bool AlertOnFl2 { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Alert again when walked forward", Order = 2, GroupName = "2. Alerts")]
+        public bool AlertOnWalk { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Alert when price takes out the fL2 bar", Order = 3, GroupName = "2. Alerts")]
+        public bool AlertOnTrigger { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Sound file", Description = "File in the NinjaTrader 8\\sounds folder", Order = 4, GroupName = "2. Alerts")]
+        public string AlertSound { get; set; }
+
+        [XmlIgnore]
+        [Display(Name = "Label text", Order = 1, GroupName = "3. Labels")]
+        public Brush LabelTextBrush { get; set; }
+
+        [Browsable(false)]
+        public string LabelTextBrushSerializable
+        {
+            get { return Serialize.BrushToString(LabelTextBrush); }
+            set { LabelTextBrush = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "Label outline", Order = 2, GroupName = "3. Labels")]
+        public Brush LabelOutlineBrush { get; set; }
+
+        [Browsable(false)]
+        public string LabelOutlineBrushSerializable
+        {
+            get { return Serialize.BrushToString(LabelOutlineBrush); }
+            set { LabelOutlineBrush = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "fL1 / fH1 background", Order = 3, GroupName = "3. Labels")]
+        public Brush LabelFillBrush { get; set; }
+
+        [Browsable(false)]
+        public string LabelFillBrushSerializable
+        {
+            get { return Serialize.BrushToString(LabelFillBrush); }
+            set { LabelFillBrush = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "fL2 / fH2 background", Order = 4, GroupName = "3. Labels")]
+        public Brush Label2FillBrush { get; set; }
+
+        [Browsable(false)]
+        public string Label2FillBrushSerializable
+        {
+            get { return Serialize.BrushToString(Label2FillBrush); }
+            set { Label2FillBrush = Serialize.StringToBrush(value); }
+        }
+
+        [Range(0, 100)]
+        [Display(Name = "Background opacity (%)", Order = 5, GroupName = "3. Labels")]
+        public int LabelFillOpacity { get; set; }
+
+        [Range(6, 40)]
+        [Display(Name = "Label font size", Order = 6, GroupName = "3. Labels")]
+        public int LabelFontSize { get; set; }
+
+        [Range(0, 200)]
+        [Display(Name = "Label offset (pixels)", Order = 7, GroupName = "3. Labels")]
+        public int LabelOffset { get; set; }
+
+        [Display(Name = "Show breakout line", Description = "Line from the extreme to the close of the bar that broke out through the EMA", Order = 1, GroupName = "4. Breakout line")]
+        public bool ShowBreakoutLine { get; set; }
+
+        [XmlIgnore]
+        [Display(Name = "Bull line", Order = 2, GroupName = "4. Breakout line")]
+        public Brush BullLineBrush { get; set; }
+
+        [Browsable(false)]
+        public string BullLineBrushSerializable
+        {
+            get { return Serialize.BrushToString(BullLineBrush); }
+            set { BullLineBrush = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "Bear line", Order = 3, GroupName = "4. Breakout line")]
+        public Brush BearLineBrush { get; set; }
+
+        [Browsable(false)]
+        public string BearLineBrushSerializable
+        {
+            get { return Serialize.BrushToString(BearLineBrush); }
+            set { BearLineBrush = Serialize.StringToBrush(value); }
+        }
+
+        [Range(1, 10)]
+        [Display(Name = "Line width", Order = 4, GroupName = "4. Breakout line")]
+        public int BreakoutLineWidth { get; set; }
+
+        [Display(Name = "Show micro DB / DT", Description = "Box + label (mDB / mDT) for two adjacent bars with the same low (high) before an fL1/fL2 (fH1/fH2); lower low (higher high) to their left, equal or higher low (equal or lower high) to their right", Order = 1, GroupName = "6. Micro DB / DT")]
+        public bool ShowMicro { get; set; }
+
+        [Display(Name = "Show micro label", Description = "Off = box only. On = \"(fL1)\"/\"(fH1)\" or \"(fL2)\"/\"(fH2)\" in parens at the micro DB/DT pair -- it's counted/read as that signal, an earlier marker alongside (not instead of) the real label placed later by the normal walk-forward logic.", Order = 8, GroupName = "6. Micro DB / DT")]
+        public bool ShowMicroLabel { get; set; }
+
+        [Range(0, 5)]
+        [Display(Name = "Tolerance (ticks)", Description = "0 = the two lows (highs) must be exactly equal", Order = 2, GroupName = "6. Micro DB / DT")]
+        public int MicroTolTicks { get; set; }
+
+        [Range(1, 40)]
+        [Display(Name = "Box height (ticks)", Order = 3, GroupName = "6. Micro DB / DT")]
+        public int MicroBoxTicks { get; set; }
+
+        [XmlIgnore]
+        [Display(Name = "Box / label fill", Order = 4, GroupName = "6. Micro DB / DT")]
+        public Brush MicroFillBrush { get; set; }
+
+        [Browsable(false)]
+        public string MicroFillBrushSerializable
+        {
+            get { return Serialize.BrushToString(MicroFillBrush); }
+            set { MicroFillBrush = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "Label text", Order = 5, GroupName = "6. Micro DB / DT")]
+        public Brush MicroTextBrush { get; set; }
+
+        [Browsable(false)]
+        public string MicroTextBrushSerializable
+        {
+            get { return Serialize.BrushToString(MicroTextBrush); }
+            set { MicroTextBrush = Serialize.StringToBrush(value); }
+        }
+
+        [Range(1, 100)]
+        [Display(Name = "Box opacity (%)", Order = 6, GroupName = "6. Micro DB / DT")]
+        public int MicroOpacity { get; set; }
+
+        [Range(0, 200)]
+        [Display(Name = "Label offset (pixels)", Order = 7, GroupName = "6. Micro DB / DT")]
+        public int MicroLabelOffset { get; set; }
+
+        [Display(Name = "Show outside-bar stripe", Description = "Stripe through outside fL2/fH2 bars where the break-order rule (live tick order / IBS) was applied", Order = 1, GroupName = "5. Outside-bar stripe")]
+        public bool ShowOutsideStripe { get; set; }
+
+        [XmlIgnore]
+        [Display(Name = "Failed inside the bar", Description = "Pullback side broke first: fL2/fH2 failed inside this bar, or (on the fL1 bar's outside bar) only a deeper first pullback", Order = 2, GroupName = "5. Outside-bar stripe")]
+        public Brush StripeDoneBrush { get; set; }
+
+        [Browsable(false)]
+        public string StripeDoneBrushSerializable
+        {
+            get { return Serialize.BrushToString(StripeDoneBrush); }
+            set { StripeDoneBrush = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "Signal stays live", Description = "Other side broke first: the bar is the live fL2/fH2 signal bar", Order = 3, GroupName = "5. Outside-bar stripe")]
+        public Brush StripeLiveBrush { get; set; }
+
+        [Browsable(false)]
+        public string StripeLiveBrushSerializable
+        {
+            get { return Serialize.BrushToString(StripeLiveBrush); }
+            set { StripeLiveBrush = Serialize.StringToBrush(value); }
+        }
+
+        [Range(1, 30)]
+        [Display(Name = "Stripe width", Order = 4, GroupName = "5. Outside-bar stripe")]
+        public int StripeWidth { get; set; }
+
+        [Range(1, 100)]
+        [Display(Name = "Stripe opacity (%)", Order = 5, GroupName = "5. Outside-bar stripe")]
+        public int StripeOpacity { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Enable countertrend filter", Description = "Only alert on fL2/fH2 triggers that are countertrend to the Trend EMA (validated web-backtest research, 2026-12-05/06): long only kept when the Trend EMA is falling, short only when it's rising. OFF by default, same convention as every filter in this project. Does NOT affect setup detection or the fL1/fL2 labels/'set up'/'walked forward' alerts -- only the final trigger alert and the CT/WT marker.", Order = 1, GroupName = "7. Trend filter")]
+        public bool TrendFilterOn { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(2, int.MaxValue)]
+        [Display(Name = "Trend EMA period", Order = 2, GroupName = "7. Trend filter")]
+        public int TrendEmaPeriod { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Trend slope lookback (bars)", Description = "Slope = TrendEMA[signal bar] - TrendEMA[signal bar - this many bars]", Order = 3, GroupName = "7. Trend filter")]
+        public int TrendSlopeLookback { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Show CT / WT marker at trigger", Description = "Only drawn when the countertrend filter is on", Order = 4, GroupName = "7. Trend filter")]
+        public bool ShowTrendMarker { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Clean failed/invalidated setup labels", Description = "When a setup is invalidated (price beyond its extreme), times out (MaxSetupBars), or ends via a second pullback before any EMA breakout -- i.e. it never reached step 6 (triggered) -- its fL1/fH1 or fL2/fH2 label is removed. EXCEPTION: if that label currently has a micro DB/DT box, the label is recolored (see the color below) instead of removed -- the micro pattern on a failed setup is itself worth flagging, not hiding. OFF by default.", Order = 1, GroupName = "8. Failed-setup labels")]
+        public bool CleanFailedLabels { get; set; }
+
+        [XmlIgnore]
+        [Display(Name = "Failed-with-micro label color", Order = 2, GroupName = "8. Failed-setup labels")]
+        public Brush FailedMicroLabelBrush { get; set; }
+
+        [Browsable(false)]
+        public string FailedMicroLabelBrushSerializable
+        {
+            get { return Serialize.BrushToString(FailedMicroLabelBrush); }
+            set { FailedMicroLabelBrush = Serialize.StringToBrush(value); }
+        }
+
+        #endregion
+    }
+}
