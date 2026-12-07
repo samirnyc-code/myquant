@@ -123,6 +123,17 @@ namespace NinjaTrader.NinjaScript.Indicators
         private Brush      stripeLiveBrush;
         private Series<double> signal;
 
+        // Only-last-setup-this-session declutter: tracks every setup that has had
+        // a label drawn in whichever session is CURRENTLY being processed (today's
+        // live session, or -- while walking historical bars -- whichever day is
+        // currently the one unfolding). Each new label hides every other entry's
+        // labels/breakout line, keeping just the newest visible; the whole list is
+        // restored (redrawn) the moment that session ends, so a closed session is
+        // always left showing every setup it had -- only the still-forming session
+        // is ever decluttered.
+        private Data.SessionIterator _sessionIt;
+        private System.Collections.Generic.List<Setup> sessionSetups;
+
         protected override void OnStateChange()
         {
             if (State == State.SetDefaults)
@@ -186,6 +197,8 @@ namespace NinjaTrader.NinjaScript.Indicators
                 CleanFailedLabels     = false;
                 FailedMicroLabelBrush = Brushes.Yellow;
 
+                OnlyLastSetupLiveSession = true;
+
                 AddPlot(Brushes.Blue, "EMA");
                 AddPlot(Brushes.DarkOrange, "TrendEMA");
             }
@@ -197,6 +210,8 @@ namespace NinjaTrader.NinjaScript.Indicators
                 bull          = new Setup { Dir = 1,  Phase = Idle };
                 bear          = new Setup { Dir = -1, Phase = Idle };
                 detached      = new System.Collections.Generic.List<Setup>();
+                sessionSetups = new System.Collections.Generic.List<Setup>();
+                _sessionIt    = new Data.SessionIterator(Bars);
                 setupCounter  = 0;
                 lastProcessed = -1;
                 eps           = TickSize * 0.5;
@@ -245,6 +260,15 @@ namespace NinjaTrader.NinjaScript.Indicators
             if (i <= lastProcessed || i < ExtremeLookback)
                 return;
             lastProcessed = i;
+
+            // Bars.IsFirstBarOfSession is known to misfire mid-session on this
+            // platform (see CumulativeDelta.cs's 2026-11-06 fix) -- SessionIterator
+            // is the reliable alternative already used elsewhere in nt8/indicators.
+            if (i > 0 && OnlyLastSetupLiveSession && _sessionIt.IsNewSession(Time.GetValueAt(i), true))
+            {
+                RestoreSessionSetups();
+                _sessionIt.GetNextSession(Time.GetValueAt(i), true);
+            }
 
             ProcessDetached(i);              // before the main setups, so a fresh detach is not stepped twice
             if (ShowBull) Step(bull, i);
@@ -486,6 +510,50 @@ namespace NinjaTrader.NinjaScript.Indicators
                     RemoveDrawObject(tag);
                     RemoveDrawObject(tag + "_box");
                 }
+        }
+
+        // Only-last-setup-this-session declutter (see field comment). Hides a
+        // superseded setup's labels/micro boxes + breakout line -- everything
+        // keyed by this setup's Id. Outside-bar stripes and the CT/WT trigger
+        // marker are keyed by bar index, not Id, and are deliberately left
+        // alone (minor decorations, not the setup markers themselves).
+        private void HideSetup(Setup s)
+        {
+            RemoveSetupLabels(s);
+            RemoveDrawObject("EFL2_bo_" + s.Id);
+        }
+
+        // Called from DrawLabel every time any fL1/fL2 (fH1/fH2) label is drawn.
+        // Keeps sessionSetups holding exactly the setups that currently have a
+        // visible label in the session being processed right now: refreshes this
+        // setup's own snapshot in place (same Id), and hides+drops every other
+        // entry so only the newest setup stays visible.
+        private void TrackSessionSetup(Setup s)
+        {
+            for (int k = sessionSetups.Count - 1; k >= 0; k--)
+            {
+                if (sessionSetups[k].Id == s.Id) { sessionSetups.RemoveAt(k); continue; }
+                HideSetup(sessionSetups[k]);
+                sessionSetups.RemoveAt(k);
+            }
+            sessionSetups.Add(Detach(s));
+        }
+
+        // Session just ended -- redraw every setup that was hidden/tracked during
+        // it at full visibility (the snapshot already has both label positions,
+        // if set), then clear the list so the new session starts clean.
+        private bool restoringSession;
+
+        private void RestoreSessionSetups()
+        {
+            restoringSession = true;   // DrawLabel must not re-hide while we're restoring
+            foreach (Setup s in sessionSetups)
+            {
+                if (s.Fl1LabelIdx >= 0) DrawLabel(s, "1", s.Fl1LabelIdx);
+                if (s.Fl2LabelIdx >= 0) DrawLabel(s, "2", s.Fl2LabelIdx);
+            }
+            sessionSetups.Clear();
+            restoringSession = false;
         }
 
         private void TrackBreakOrder()
@@ -759,6 +827,8 @@ namespace NinjaTrader.NinjaScript.Indicators
                       textBrushOverride ?? LabelTextBrush, labelFont, TextAlignment.Center,
                       LabelOutlineBrush, n == "1" ? LabelFillBrush : Label2FillBrush, LabelFillOpacity);
             MarkMicro(s, n, idx);
+            if (OnlyLastSetupLiveSession && !restoringSession)
+                TrackSessionSetup(s);
         }
 
         // micro double bottom / top before the fL1/fL2 bar idx: two adjacent bars with the same low
@@ -1091,6 +1161,10 @@ namespace NinjaTrader.NinjaScript.Indicators
             get { return Serialize.BrushToString(FailedMicroLabelBrush); }
             set { FailedMicroLabelBrush = Serialize.StringToBrush(value); }
         }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Only show last setup (this session)", Description = "Chart-declutter only: hides every earlier setup's labels/micro boxes/breakout line in whichever session is still forming (today's live session), keeping just the newest one visible. The moment that session ends, everything hidden during it is redrawn -- a closed/prior session always ends up showing every setup it had. Does not affect alerts or setup detection.", Order = 1, GroupName = "9. Live-session declutter")]
+        public bool OnlyLastSetupLiveSession { get; set; }
 
         #endregion
     }
