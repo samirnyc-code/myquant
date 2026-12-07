@@ -280,6 +280,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 
         private void Step(Setup s, int i)
         {
+            CheckLiveMicro(s, i);
             int d = s.Dir;
 
             // price went beyond the extreme -> the setup is void. It never
@@ -659,6 +660,7 @@ namespace NinjaTrader.NinjaScript.Indicators
         // goes beyond its extreme
         private void StepDetached(Setup t, int i)
         {
+            CheckLiveMicro(t, i);
             if (Beyond(PbSide(i, t.Dir), t.ExtPrice, t.Dir))
             {
                 t.Phase = Idle;
@@ -848,6 +850,68 @@ namespace NinjaTrader.NinjaScript.Indicators
             MarkMicro(s, n, idx);
             if (OnlyLastSetupLiveSession && !restoringSession)
                 TrackSessionSetup(s);
+        }
+
+        // Live version of the micro DB/DT check: called once per closed bar while
+        // a setup is actively searching for its next label (SeekPb/Pb1 before fL1,
+        // SeekL2/Signal2 before fL2). Checks only the ONE pair that just became
+        // confirmable (right-neighbour bar i just closed), so the box + "(fL1)"/
+        // "(fL2)" marker appears the moment it forms -- the earliest point it can
+        // possibly be known -- instead of waiting for the real fL1/fL2 label to
+        // fire later and finding it only retroactively (which also classified
+        // it wrong whenever fL1 had already confirmed by the time MarkMicro's old
+        // bulk rescan ran: everything in that one backward sweep got stamped with
+        // whichever single "n" the caller passed, even a pair that actually formed
+        // after the phase had already moved on to searching for fL2). Here the
+        // label is whichever phase is ACTUALLY active bar by bar, so that can't
+        // happen. MarkMicro (below, still called from DrawLabel at the real label
+        // and at session-restore) is unchanged -- it re-finds/redraws the same
+        // pairs from the same bar data, which is harmless and idempotent, and is
+        // what restores a hidden setup's micro boxes after HideSetup removed them.
+        private void CheckLiveMicro(Setup s, int i)
+        {
+            if (!ShowMicro)
+                return;
+            bool seekingFl1 = s.Phase == SeekPb || s.Phase == Pb1;
+            bool seekingFl2 = s.Phase == SeekL2 || s.Phase == Signal2;
+            if (!seekingFl1 && !seekingFl2)
+                return;
+
+            string n     = seekingFl1 ? "1" : "2";
+            int    start = seekingFl1 ? s.ExtIdx : s.Fl1TrigIdx;
+            int    d     = s.Dir;
+            int    k     = i - 1;          // candidate pair = bars (k-1, k); right neighbour = i
+            if (k - 2 < start || k - 2 < 0)
+                return;
+
+            double tol = MicroTolTicks * TickSize + eps * 0.01;
+            double a = PbSide(k - 1, d), b = PbSide(k, d);
+            if (Math.Abs(a - b) > tol)
+                return;
+            double p = d > 0 ? Math.Min(a, b) : Math.Max(a, b);
+            if (!Beyond(PbSide(k - 2, d), p, d))                               // left: lower low / higher high
+                return;
+            if (Beyond(PbSide(i, d), p - d * MicroTolTicks * TickSize, d))      // right (bar i): equal or higher / lower
+                return;
+
+            string prefix = "EFL2_mic_" + (d > 0 ? "B" : "T") + "_" + s.Id + "_" + n + "_";
+            string tag    = prefix + k;
+            if (s.MicroTags == null)
+                s.MicroTags = new System.Collections.Generic.List<string>();
+            if (s.MicroTags.Contains(tag))
+                return;                    // already marked (defensive -- shouldn't happen)
+
+            s.MicroTags.Add(tag);
+            if (n == "1") s.HasMicroFl1 = true; else s.HasMicroFl2 = true;
+            Draw.Rectangle(this, tag + "_box", false,
+                           CurrentBar - (k - 2), p,
+                           CurrentBar - i, p + d * MicroBoxTicks * TickSize,
+                           Brushes.Transparent, MicroFillBrush, MicroOpacity);
+            if (ShowMicroLabel)
+                Draw.Text(this, tag, false, "(" + (d > 0 ? "fL" : "fH") + n + ")",
+                          CurrentBar - k, p, d > 0 ? -MicroLabelOffset : MicroLabelOffset,
+                          MicroTextBrush, labelFont, TextAlignment.Center,
+                          Brushes.Goldenrod, MicroFillBrush, 100);
         }
 
         // micro double bottom / top before the fL1/fL2 bar idx: two adjacent bars with the same low
