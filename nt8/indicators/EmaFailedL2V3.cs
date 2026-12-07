@@ -132,7 +132,8 @@ namespace NinjaTrader.NinjaScript.Indicators
         // always left showing every setup it had -- only the still-forming session
         // is ever decluttered.
         private Data.SessionIterator _sessionIt;
-        private System.Collections.Generic.List<Setup> sessionSetups;
+        private System.Collections.Generic.List<Setup> sessionSetups;     // the currently-visible trailing window
+        private System.Collections.Generic.List<Setup> sessionAllSetups;  // every setup this session, window or not
 
         protected override void OnStateChange()
         {
@@ -211,8 +212,9 @@ namespace NinjaTrader.NinjaScript.Indicators
                 bull          = new Setup { Dir = 1,  Phase = Idle };
                 bear          = new Setup { Dir = -1, Phase = Idle };
                 detached      = new System.Collections.Generic.List<Setup>();
-                sessionSetups = new System.Collections.Generic.List<Setup>();
-                _sessionIt    = new Data.SessionIterator(Bars);
+                sessionSetups    = new System.Collections.Generic.List<Setup>();
+                sessionAllSetups = new System.Collections.Generic.List<Setup>();
+                _sessionIt       = new Data.SessionIterator(Bars);
                 setupCounter  = 0;
                 lastProcessed = -1;
                 eps           = TickSize * 0.5;
@@ -525,22 +527,29 @@ namespace NinjaTrader.NinjaScript.Indicators
         }
 
         // Called from DrawLabel every time any fL1/fL2 (fH1/fH2) label is drawn.
-        // sessionSetups holds, in oldest-to-newest order, the setups that currently
-        // have a visible label in the session being processed right now. An update
-        // to a setup already in the list (walk-forward, fL1->fL2) refreshes its
-        // snapshot in place without changing its recency position; a brand-new
-        // setup is appended as the newest, then anything beyond the last
-        // VisibleSetupsThisSession entries is hidden and dropped.
+        // sessionSetups holds, in oldest-to-newest order, the setups CURRENTLY
+        // VISIBLE (the trailing window) in the session being processed right now.
+        // sessionAllSetups holds EVERY setup from this session, window or not --
+        // pushing a setup out of the visible window only hides it, it is never
+        // dropped from sessionAllSetups, so a full restore at session-end can
+        // bring back everything that session ever had, not just the last window.
+        // An update to a setup already tracked (walk-forward, fL1->fL2) refreshes
+        // its snapshot in place in both lists; a brand-new setup is appended to
+        // both, then the window is trimmed down to VisibleSetupsThisSession.
         private void TrackSessionSetup(Setup s)
         {
-            for (int k = 0; k < sessionSetups.Count; k++)
-                if (sessionSetups[k].Id == s.Id)
+            for (int k = 0; k < sessionAllSetups.Count; k++)
+                if (sessionAllSetups[k].Id == s.Id)
                 {
-                    sessionSetups[k] = Detach(s);
+                    sessionAllSetups[k] = Detach(s);
+                    for (int j = 0; j < sessionSetups.Count; j++)
+                        if (sessionSetups[j].Id == s.Id) { sessionSetups[j] = sessionAllSetups[k]; break; }
                     return;
                 }
 
-            sessionSetups.Add(Detach(s));
+            Setup snap = Detach(s);
+            sessionAllSetups.Add(snap);
+            sessionSetups.Add(snap);
             while (sessionSetups.Count > Math.Max(1, VisibleSetupsThisSession))
             {
                 HideSetup(sessionSetups[0]);
@@ -548,19 +557,20 @@ namespace NinjaTrader.NinjaScript.Indicators
             }
         }
 
-        // Session just ended -- redraw every setup that was hidden/tracked during
-        // it at full visibility (the snapshot already has both label positions,
-        // if set), then clear the list so the new session starts clean.
+        // Session just ended -- redraw EVERY setup this session ever had (not just
+        // whatever was still in the visible window) at full visibility, then clear
+        // both lists so the new session starts clean.
         private bool restoringSession;
 
         private void RestoreSessionSetups()
         {
             restoringSession = true;   // DrawLabel must not re-hide while we're restoring
-            foreach (Setup s in sessionSetups)
+            foreach (Setup s in sessionAllSetups)
             {
                 if (s.Fl1LabelIdx >= 0) DrawLabel(s, "1", s.Fl1LabelIdx);
                 if (s.Fl2LabelIdx >= 0) DrawLabel(s, "2", s.Fl2LabelIdx);
             }
+            sessionAllSetups.Clear();
             sessionSetups.Clear();
             restoringSession = false;
         }
