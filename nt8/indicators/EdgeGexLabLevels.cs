@@ -25,20 +25,23 @@
 // bottom with a leader line back to the zone when pushed — same idiom as
 // WyckoffVPLevels.cs's DrawLabels (chart-label-no-overlap is a hard rule here).
 //
-// GEX profile: a two-sided diverging bar per strike — calls (green) extend right from a
-// zero-line, puts (purple) extend left from the SAME zero-line, same convention as Edge
-// GEX Lab's own "GEX BY STRIKE" browser chart (a single net-sign bar doesn't look
-// anything like it — tried that first, wrong). The zero-line sits a fixed width in from
-// the chart's right edge. Fed by the exporter's "strikes" flat (strike, call_gex,
-// put_gex) triplets. The exporter pre-filters which strikes are included to a %-of-spot
-// band (2/5/10%, or auto — same widest-that-fits-under-80-bars algorithm as the web
-// app's own LiveMap.tsx autoRange) so the ladder doesn't massively outnumber what the
-// browser itself shows.
+// GEX profile has TWO render modes, toggled live (Split button), both fed by the
+// exporter's "strikes" flat (strike, call_gex, put_gex) triplets:
+//   Net (default): one bar per strike, single direction off the chart's right edge,
+//     colored by net sign — simplest to read at a glance as a chart overlay.
+//   Split: a two-sided diverging bar — calls (green) extend right from a zero-line,
+//     puts (purple) extend left from the SAME zero-line, matching Edge GEX Lab's own
+//     "GEX BY STRIKE" browser chart. The zero-line sits a fixed width in from the
+//     chart's right edge.
+// The exporter pre-filters which strikes are included to a %-of-spot band (2/5/10%, or
+// auto — same widest-that-fits-under-80-bars algorithm as the web app's own LiveMap.tsx
+// autoRange) so the ladder doesn't massively outnumber what the browser itself shows.
 //
-// Chart-toolbar buttons: 0DTE/+1d/+2d/+3d/+4d/+7d/All (which expiries feed the map),
-// 2%/5%/10% (click again to return to auto), and two master show/hide switches — Levels
-// (the 3 zones) and Bars (the GEX profile) — independent of each level's own Enabled
-// property in the Properties dialog.
+// Chart-toolbar buttons (a "GEX Lab" header label, pushed well clear of whatever's
+// already on the toolbar, then everything below): 0DTE/+1d/+2d/+3d/+4d/+7d/All (which
+// expiries feed the map), 2%/5%/10% (click again to return to auto), Levels/Bars (master
+// show/hide, independent of each level's own Enabled property in the Properties
+// dialog), and Split (toggles the GEX profile between Net and the two-sided chart).
 //
 // SCOPE still not built (deferred, per the control-board row): all gamma-flip lines (only
 // the nearest is in the export today), regime/coverage/vol-drift text box.
@@ -114,6 +117,15 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private Button _levelsButton, _barsButton;
 		private bool _levelsVisible = true, _barsVisible = true;
 
+		// Profile render mode — session-only (not written to control_{Ticker}.json, the
+		// exporter already ships both call_gex and put_gex; this is purely a local choice
+		// of how to draw them). Default Net: one bar per strike, single direction, colored
+		// by net sign — user's call after comparing both ("I think Net is better"). Split:
+		// the two-sided diverging bar (calls right/puts left of a zero-line), matching the
+		// browser's own "GEX BY STRIKE" chart.
+		private Button _splitButton, _headerLabel;
+		private bool _splitMode = false;
+
 		protected override void OnStateChange()
 		{
 			if (State == State.SetDefaults)
@@ -168,6 +180,19 @@ namespace NinjaTrader.NinjaScript.Indicators
 			style.Setters.Add(new Setter(Button.MarginProperty, new Thickness(1, 0, 1, 0)));
 			style.Setters.Add(new Setter(Button.PaddingProperty, new Thickness(4, 1, 4, 1)));
 
+			// Group header, pushed well clear of whatever's already on the toolbar (large
+			// left margin — Add() already appends to the end of Chart.MainMenu, an
+			// ObservableCollection<object> rendered in insertion order, so everything below
+			// lands to the right of it and of anything added before us).
+			_headerLabel = new Button
+			{
+				Content = "GEX Lab", IsEnabled = false, FontSize = 11, FontWeight = FontWeights.Bold,
+				Margin = new Thickness(40, 0, 6, 0), Padding = new Thickness(2, 1, 2, 1),
+				Background = System.Windows.Media.Brushes.Transparent, BorderThickness = new Thickness(0),
+				Foreground = System.Windows.Media.Brushes.LightGray
+			};
+			_chartWindow.MainMenu.Add(_headerLabel);
+
 			_dteButtons = new Button[DteLabels.Length];
 			for (int i = 0; i < DteLabels.Length; i++)
 			{
@@ -194,12 +219,17 @@ namespace NinjaTrader.NinjaScript.Indicators
 			_barsButton.Click += BarsButtonClick;
 			_chartWindow.MainMenu.Add(_barsButton);
 
+			_splitButton = new Button { Content = "Split", Style = style };
+			_splitButton.Click += SplitButtonClick;
+			_chartWindow.MainMenu.Add(_splitButton);
+
 			UpdateButtonVisuals();
 			_buttonsAdded = true;
 		}
 
 		private void RemoveButtons()
 		{
+			if (_headerLabel != null) _chartWindow.MainMenu.Remove(_headerLabel);
 			if (_dteButtons != null)
 				foreach (Button b in _dteButtons)
 					if (b != null) { _chartWindow.MainMenu.Remove(b); b.Click -= DteButtonClick; }
@@ -208,6 +238,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 					if (b != null) { _chartWindow.MainMenu.Remove(b); b.Click -= BandButtonClick; }
 			if (_levelsButton != null) { _chartWindow.MainMenu.Remove(_levelsButton); _levelsButton.Click -= LevelsButtonClick; }
 			if (_barsButton != null) { _chartWindow.MainMenu.Remove(_barsButton); _barsButton.Click -= BarsButtonClick; }
+			if (_splitButton != null) { _chartWindow.MainMenu.Remove(_splitButton); _splitButton.Click -= SplitButtonClick; }
 		}
 
 		private void DteButtonClick(object sender, RoutedEventArgs e)
@@ -234,12 +265,21 @@ namespace NinjaTrader.NinjaScript.Indicators
 		{
 			_levelsVisible = !_levelsVisible;
 			UpdateButtonVisuals();
+			ForceRefresh();
 		}
 
 		private void BarsButtonClick(object sender, RoutedEventArgs e)
 		{
 			_barsVisible = !_barsVisible;
 			UpdateButtonVisuals();
+			ForceRefresh();
+		}
+
+		private void SplitButtonClick(object sender, RoutedEventArgs e)
+		{
+			_splitMode = !_splitMode;
+			UpdateButtonVisuals();
+			ForceRefresh();
 		}
 
 		private void UpdateButtonVisuals()
@@ -252,6 +292,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 					HighlightToggle(_bandButtons[i], _curBandPct == BandValues[i]);
 			if (_levelsButton != null) HighlightToggle(_levelsButton, _levelsVisible);
 			if (_barsButton != null) HighlightToggle(_barsButton, _barsVisible);
+			if (_splitButton != null) HighlightToggle(_splitButton, _splitMode);
 		}
 
 		private static void HighlightToggle(Button b, bool active)
@@ -379,7 +420,11 @@ namespace NinjaTrader.NinjaScript.Indicators
 				zoneLeft = Math.Max(panelLeft, Math.Min(panelRight, zoneLeft));
 			}
 
-			if (_barsVisible) DrawProfile(chartScale, panelRight);
+			if (_barsVisible)
+			{
+				if (_splitMode) DrawProfileSplit(chartScale, panelRight);
+				else DrawProfileNet(chartScale, panelRight);
+			}
 
 			if (_levelsVisible)
 			{
@@ -455,12 +500,47 @@ namespace NinjaTrader.NinjaScript.Indicators
 			finally { tf.Dispose(); }
 		}
 
+		// VP-style single bar per strike: one direction, width proportional to |net_gex|,
+		// colored by sign (green = call-dominated, purple = put-dominated) — simpler to
+		// read at a glance as a chart overlay than the two-sided version, the user's
+		// preferred default after comparing both.
+		private void DrawProfileNet(ChartScale chartScale, float panelRight)
+		{
+			if (!Profile_Enabled || strikesFlat.Length < 6) return;
+
+			double maxAbs = 0;
+			for (int i = 0; i + 2 < strikesFlat.Length; i += 3)
+				maxAbs = Math.Max(maxAbs, Math.Abs(strikesFlat[i + 1] + strikesFlat[i + 2]));
+			if (maxAbs <= 0) return;
+
+			double stepPoints = Math.Abs(strikesFlat[3] - strikesFlat[0]);
+			if (stepPoints <= 0) stepPoints = 5.0;
+			float rowH = Math.Abs(chartScale.GetYByValue(0.0) - chartScale.GetYByValue(stepPoints));
+			if (rowH < 1f) rowH = 1f;
+
+			var posBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(Profile_PosColor, Profile_Opacity / 100f));
+			var negBrush = new D2DSolidColorBrush(RenderTarget, ToColor4(Profile_NegColor, Profile_Opacity / 100f));
+			try
+			{
+				for (int i = 0; i + 2 < strikesFlat.Length; i += 3)
+				{
+					double strike = strikesFlat[i];
+					double netGex = strikesFlat[i + 1] + strikesFlat[i + 2];
+					float y = chartScale.GetYByValue(strike);
+					float w = (float)(Profile_WidthPx * Math.Abs(netGex) / maxAbs);
+					var brush = netGex >= 0 ? posBrush : negBrush;
+					RenderTarget.FillRectangle(new RectangleF(panelRight - w, y - rowH / 2f, w, Math.Max(1f, rowH - 0.5f)), brush);
+				}
+			}
+			finally { posBrush.Dispose(); negBrush.Dispose(); }
+		}
+
 		// Two-sided diverging bar per strike — calls (green) extend right from a zero-line,
 		// puts (purple) extend left from the SAME zero-line — same visual convention as
 		// Edge GEX Lab's own "GEX BY STRIKE" browser chart. The zero-line sits
 		// Profile_WidthPx in from the chart's right edge (a fixed-width lane hugging the
 		// right side, per explicit ask), not centered on the whole chart.
-		private void DrawProfile(ChartScale chartScale, float panelRight)
+		private void DrawProfileSplit(ChartScale chartScale, float panelRight)
 		{
 			if (!Profile_Enabled || strikesFlat.Length < 6) return;
 
