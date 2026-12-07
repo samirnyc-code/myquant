@@ -1,0 +1,11 @@
+{
+  "ticker": "SPX",
+  "as_of": "2026-12-07T11:52:31Z",
+  "pulled_at": "2026-12-07T11:52:34.262285+00:00",
+  "feed_kind": "schwab",
+  "spot": 7297.07,
+  "call_wall": 7400.0,
+  "put_wall": 7300.0,
+  "flip": 7340.0258,
+  "regime": "negative"
+}
