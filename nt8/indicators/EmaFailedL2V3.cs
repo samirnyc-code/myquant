@@ -78,23 +78,45 @@ namespace NinjaTrader.NinjaScript.Indicators
         private const int Signal2 = 4; // fL2 live, walks forward until price goes above it
         private const int Done    = 5;
 
-        // One open 4t-scalp simulation per triggered fL2/fH2. Entry = 1t beyond
-        // the SB's trigger-side extreme (OppSide) -- already exactly where
-        // Triggered() fires, since on a tick grid "beyond" means by at least one
-        // tick. Target = entry + 4t, counted as hit only 1t THROUGH it (this
-        // project's "+1-tick-through" fill-realism convention, see the EFL2 web
-        // research -- touch-fill alone is optimistic), i.e. 6t total from the SB
-        // extreme. Stop = 1t beyond the SB's OTHER (pullback-side) extreme.
+        // One open scalp simulation per triggered fL2/fH2 (type "fL2"/"fH2") or
+        // live-detected micro DB/DT pattern (type "mDB"/"mDT", see CheckLiveMicro).
+        // ALL THREE of entry/stop/target require trading 1t THROUGH the nominal
+        // level before counting as filled (this project's "+1-tick-through" fill-
+        // realism convention, see the EFL2 web research -- touch-fill alone is
+        // optimistic) -- "always required", not a toggle. Nom* are the clean
+        // trader-facing order prices (SB extreme +/-1t, target = entry+ScalpTicks);
+        // EntryPx/StopPx/TargetPx are the through-adjusted levels actually used to
+        // resolve win/loss (each one more tick further than its Nom* counterpart).
         private class OpenTrade
         {
-            public int    Id;
+            public int    Id;          // setup Id for fL2/fH2 (ties to tradeOutcome + DrawLabel's tag);
+                                        // a synthetic negative id for mDB/mDT (never recolors a label)
             public int    Dir;
-            public int    AnchorIdx;   // SB bar -- where the fL2/fH2 label sits
-            public double EntryPx;
-            public double StopPx;
-            public double TargetPx;   // the 6t-through level, not the bare 5t touch level
-            public Setup  Snap;       // full clone from Triggered() -- DrawLabel's MarkMicro needs
-                                       // real ExtIdx/Fl1TrigIdx/MicroTags, not a bare {Id,Dir} stub
+            public string Type;        // "fL2" / "fH2" / "mDB" / "mDT"
+            public int    AnchorIdx;   // SB (or micro-pair) bar
+            public bool   Rth;
+            public double NomEntry, NomStop, NomTarget;     // display prices
+            public double EntryPx, StopPx, TargetPx;        // through-adjusted fill/trigger levels
+            public Setup  Snap;        // only set for fL2/fH2 -- DrawLabel's MarkMicro needs real
+                                        // ExtIdx/Fl1TrigIdx/MicroTags, not a bare {Id,Dir} stub; null
+                                        // for mDB/mDT (nothing to recolor, logged/counted only)
+        }
+
+        private class TradeRecord
+        {
+            public DateTime Time;
+            public string   Type;
+            public bool     Win;
+            public bool     Rth;
+            public double   EntryPx, TargetPx, StopPx;   // nominal, trader-facing order prices
+            public double   Pnl;                         // $ realized, fixed at resolution time
+                                                           // (not recomputed later if ScalpTicks changes)
+        }
+
+        private class SessionBucket
+        {
+            public DateTime SessionDate;
+            public System.Collections.Generic.List<TradeRecord> Trades = new System.Collections.Generic.List<TradeRecord>();
         }
 
         private class Setup
@@ -159,13 +181,23 @@ namespace NinjaTrader.NinjaScript.Indicators
         // scoped) so a resolved color survives session-restore redraws.
         private System.Collections.Generic.List<OpenTrade> openTrades;
         private System.Collections.Generic.Dictionary<int, Brush> tradeOutcome;
+        private int microTradeCounter;   // synthetic negative OpenTrade.Id source for mDB/mDT
 
-        // Running session W/L/$ tile (see DrawStatsTile). Reset at the same
-        // session boundary the declutter feature uses, but independent of
-        // whether that feature's toggle is on.
-        private int    sessWins;
-        private int    sessLosses;
-        private double sessPnl;
+        // Every session's trade log (see SessionBucket/DrawStatsTile). A new
+        // bucket is pushed at the same session boundary the declutter feature
+        // uses, but independent of whether that feature's toggle is on -- past
+        // buckets are never cleared, only capped in the tile's display (MaxSessionsInTile).
+        private System.Collections.Generic.List<SessionBucket> allSessions;
+
+        // RTH/ETH split: same proven SessionIterator+TradingHours idiom as
+        // SessionSRLevelsV10.cs's _rthMembershipIter/ConvertToRthTz (deliberately
+        // NOT a hand-rolled HH:mm comparison -- this machine's clock/timezone is
+        // known not to match the user's, see CLAUDE.md; TradingHours is NT8's own
+        // DST/holiday-aware resolution, not ours to get wrong).
+        private TradingHours    _rthHours;
+        private Data.SessionIterator _rthMembershipIter;
+        private bool            _rthOk;
+        private TimeZoneInfo    _displayTz;
 
         protected override void OnStateChange()
         {
@@ -235,6 +267,13 @@ namespace NinjaTrader.NinjaScript.Indicators
 
                 ShowSessionStatsTile = true;
                 StatsTilePosition    = TextPosition.TopRight;
+                ScalpTicks           = 4;
+                MaxSessionsInTile    = 5;
+                RthTemplateName      = "CME US Index Futures RTH";
+                WinBrush             = Brushes.Lime;
+                LossBrush            = Brushes.Red;
+
+                ArrowOnlyMode        = false;
 
                 AddPlot(Brushes.Blue, "EMA");
                 AddPlot(Brushes.DarkOrange, "TrendEMA");
@@ -252,6 +291,8 @@ namespace NinjaTrader.NinjaScript.Indicators
                 _sessionIt       = new Data.SessionIterator(Bars);
                 openTrades       = new System.Collections.Generic.List<OpenTrade>();
                 tradeOutcome     = new System.Collections.Generic.Dictionary<int, Brush>();
+                microTradeCounter = 0;
+                allSessions      = new System.Collections.Generic.List<SessionBucket>();
                 setupCounter  = 0;
                 lastProcessed = -1;
                 eps           = TickSize * 0.5;
@@ -259,6 +300,20 @@ namespace NinjaTrader.NinjaScript.Indicators
                 labelFont     = new SimpleFont("Arial", LabelFontSize) { Bold = true };
                 stripeDoneBrush = Faded(StripeDoneBrush);
                 stripeLiveBrush = Faded(StripeLiveBrush);
+
+                _displayTz = NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo;
+                try
+                {
+                    _rthHours = TradingHours.Get(RthTemplateName);
+                    if (_rthHours == null) throw new Exception("template not found");
+                    _rthMembershipIter = new Data.SessionIterator(_rthHours);
+                    _rthOk = true;
+                }
+                catch (Exception ex)
+                {
+                    Print("EmaFailedL2V3: WARNING - RTH template '" + RthTemplateName + "' did not resolve (" + ex.Message + "). RTH/ETH split disabled; every trade will log as ETH.");
+                    _rthOk = false;
+                }
             }
         }
 
@@ -311,16 +366,19 @@ namespace NinjaTrader.NinjaScript.Indicators
                 return;
             lastProcessed = i;
 
+            if (allSessions.Count == 0)
+                allSessions.Add(new SessionBucket { SessionDate = Time.GetValueAt(i).Date });
+
             // Bars.IsFirstBarOfSession is known to misfire mid-session on this
             // platform (see CumulativeDelta.cs's 2026-11-06 fix) -- SessionIterator
             // is the reliable alternative already used elsewhere in nt8/indicators.
             // Detection itself always runs (not gated by OnlyLastSetupLiveSession)
-            // so the session stats tile resets correctly even with that toggle off.
+            // so a new session bucket always starts even with that toggle off.
             if (i > 0 && _sessionIt.IsNewSession(Time.GetValueAt(i), true))
             {
                 if (OnlyLastSetupLiveSession)
                     RestoreSessionSetups();
-                sessWins = 0; sessLosses = 0; sessPnl = 0.0;
+                allSessions.Add(new SessionBucket { SessionDate = Time.GetValueAt(i).Date });
                 _sessionIt.GetNextSession(Time.GetValueAt(i), true);
             }
 
@@ -386,41 +444,146 @@ namespace NinjaTrader.NinjaScript.Indicators
             }
         }
 
-        // Shared by both resolution paths: recolors the fL2/fH2 label (lime/red)
-        // and updates the running session W/L/$ tile.
+        // Opens one scalp simulation anchored at bar idx (the SB for fL2/fH2, or
+        // the micro-pair's own bar for mDB/mDT). ALL THREE of entry/stop/target
+        // require 1t THROUGH their nominal level before counting as filled/hit --
+        // "always required" (this project's fill-realism convention), not a
+        // toggle. Nom* stay the clean trader-facing order prices for the log;
+        // EntryPx/StopPx/TargetPx are the through-adjusted levels actually tested
+        // by CheckOpenTradesTick/CheckOpenTrades. id/snap: pass the setup's real
+        // Id + Detach(s) for fL2/fH2 (so a resolution can recolor its label via
+        // DrawLabel); pass null snap for mDB/mDT (nothing to recolor, log-only)
+        // -- those get a synthetic negative id so they can never collide with
+        // (or accidentally recolor) a real setup's label.
+        private void OpenTradeFrom(int idx, int dir, string type, int id, Setup snap)
+        {
+            double oppExt = OppSide(idx, dir);
+            double pbExt  = PbSide(idx, dir);
+            double nomEntry  = oppExt + dir * TickSize;
+            double nomStop   = pbExt  - dir * TickSize;
+            double nomTarget = nomEntry + dir * ScalpTicks * TickSize;
+
+            openTrades.Add(new OpenTrade
+            {
+                Id = id, Dir = dir, Type = type, AnchorIdx = idx, Snap = snap,
+                Rth = IsRth(Time.GetValueAt(idx)),
+                NomEntry = nomEntry, NomStop = nomStop, NomTarget = nomTarget,
+                EntryPx  = nomEntry  + dir * TickSize,          // +1t through
+                StopPx   = nomStop   - dir * TickSize,          // +1t through
+                TargetPx = nomTarget + dir * TickSize           // +1t through
+            });
+        }
+
+        // Shared by both resolution paths: recolors the fL2/fH2 label (lime/red
+        // BACKGROUND, not text -- see DrawLabel) when there is one to recolor,
+        // and logs the trade into the current session's bucket.
         private void ResolveTrade(OpenTrade t, bool win)
         {
-            tradeOutcome[t.Id] = win ? Brushes.Lime : Brushes.Red;
-            DrawLabel(t.Snap, "2", t.AnchorIdx);
+            if (t.Snap != null)
+            {
+                tradeOutcome[t.Id] = win ? WinBrush : LossBrush;
+                DrawLabel(t.Snap, "2", t.AnchorIdx);
+            }
 
             double tickValue = TickSize * Instrument.MasterInstrument.PointValue;
+            double pnl;
             if (win)
             {
-                sessWins++;
-                sessPnl += 4 * tickValue;
+                pnl = ScalpTicks * tickValue;
             }
             else
             {
-                sessLosses++;
-                double riskTicks = Math.Abs(t.EntryPx - t.StopPx) / TickSize;
-                sessPnl -= riskTicks * tickValue;
+                // through-adjusted risk: nominal entry-to-stop distance +2t (1t
+                // through each side) -- matches OpenTradeFrom's EntryPx/StopPx.
+                double riskTicks = Math.Abs(t.NomEntry - t.NomStop) / TickSize + 2;
+                pnl = -riskTicks * tickValue;
             }
+
+            if (allSessions.Count == 0)
+                allSessions.Add(new SessionBucket { SessionDate = Time.GetValueAt(t.AnchorIdx).Date });
+            allSessions[allSessions.Count - 1].Trades.Add(new TradeRecord
+            {
+                Time = Time.GetValueAt(t.AnchorIdx), Type = t.Type, Win = win, Rth = t.Rth,
+                EntryPx = t.NomEntry, TargetPx = t.NomTarget, StopPx = t.NomStop, Pnl = pnl
+            });
         }
 
-        // Running session W/L/$/WR tile -- resets at the same session boundary
-        // as the declutter feature (ProcessClosedBar), independent of whether
-        // that feature's toggle is on.
+        // RTH/ETH membership -- same proven idiom as SessionSRLevelsV10.cs's
+        // _rthMembershipIter/ConvertToRthTz (TradingHours-resolved, DST/holiday-
+        // aware; deliberately not a hand-rolled HH:mm compare -- see field comment).
+        private DateTime ConvertToRthTz(DateTime t)
+        {
+            if (_rthHours == null)
+                return t;
+            TimeZoneInfo rthTz = _rthHours.TimeZoneInfo;
+            return rthTz.Equals(_displayTz) ? t : TimeZoneInfo.ConvertTime(t, _displayTz, rthTz);
+        }
+
+        private bool IsRth(DateTime barTime)
+        {
+            if (!_rthOk || _rthMembershipIter == null)
+                return false;
+            DateTime tRth = ConvertToRthTz(barTime);
+            if (_rthMembershipIter.IsNewSession(tRth, true))
+                _rthMembershipIter.GetNextSession(tRth, true);
+            return tRth >= _rthMembershipIter.ActualSessionBegin && tRth <= _rthMembershipIter.ActualSessionEnd;
+        }
+
+        // Full trade-log tile: every session gets its own block (newest first,
+        // capped at MaxSessionsInTile -- older sessions stay fully in memory,
+        // just not displayed), each with an All/RTH/ETH summary line followed by
+        // one row per trade (chronological, oldest first within the session):
+        // time, type (fL2/fH2/mDB/mDT), RTH or ETH, W/L, entry/target/stop.
         private void DrawStatsTile()
         {
             if (!ShowSessionStatsTile)
                 return;
-            int    total = sessWins + sessLosses;
-            double wr    = total > 0 ? 100.0 * sessWins / total : 0.0;
-            string text  = string.Format("EFL2 session: {0}W {1}L ({2:F0}% WR)   {3}",
-                                          sessWins, sessLosses, wr, sessPnl.ToString("+$0.00;-$0.00;$0.00"));
-            Draw.TextFixed(this, "EFL2_stats_tile", text, StatsTilePosition,
+
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            int shown = 0;
+            for (int si = allSessions.Count - 1; si >= 0 && shown < Math.Max(1, MaxSessionsInTile); si--, shown++)
+            {
+                SessionBucket sess = allSessions[si];
+                bool isLive = si == allSessions.Count - 1;
+                sb.AppendFormat("=== {0:yyyy-MM-dd}{1} ===\n", sess.SessionDate, isLive ? " (live)" : "");
+                AppendBucketSummary(sb, "ALL", sess.Trades, null);
+                AppendBucketSummary(sb, "RTH", sess.Trades, true);
+                AppendBucketSummary(sb, "ETH", sess.Trades, false);
+                foreach (TradeRecord r in sess.Trades)
+                    sb.AppendFormat("  {0:HH:mm:ss} {1,-3} {2}  {3}  E={4} T={5} S={6}  {7}\n",
+                                    r.Time, r.Type, r.Rth ? "RTH" : "ETH", r.Win ? "WIN " : "LOSS",
+                                    Instrument.MasterInstrument.FormatPrice(r.EntryPx),
+                                    Instrument.MasterInstrument.FormatPrice(r.TargetPx),
+                                    Instrument.MasterInstrument.FormatPrice(r.StopPx),
+                                    r.Pnl.ToString("+$0.00;-$0.00"));
+            }
+            if (allSessions.Count > MaxSessionsInTile)
+                sb.AppendFormat("... {0} earlier session(s) not shown\n", allSessions.Count - MaxSessionsInTile);
+
+            Draw.TextFixed(this, "EFL2_stats_tile", sb.ToString(), StatsTilePosition,
                            Brushes.White, labelFont,
                            Brushes.DimGray, new SolidColorBrush(Color.FromArgb(200, 20, 24, 29)), 80);
+        }
+
+        // rthFilter: null = all trades, true = RTH only, false = ETH only.
+        private void AppendBucketSummary(System.Text.StringBuilder sb, string label,
+                                          System.Collections.Generic.List<TradeRecord> trades, bool? rthFilter)
+        {
+            int wins = 0, losses = 0;
+            double grossWin = 0, grossLoss = 0, net = 0;
+            foreach (TradeRecord r in trades)
+            {
+                if (rthFilter.HasValue && r.Rth != rthFilter.Value)
+                    continue;
+                if (r.Win) { wins++; grossWin += r.Pnl; } else { losses++; grossLoss += -r.Pnl; }
+                net += r.Pnl;
+            }
+            int    total = wins + losses;
+            double wr    = total > 0 ? 100.0 * wins / total : 0.0;
+            double pf    = grossLoss > 0 ? grossWin / grossLoss : (grossWin > 0 ? double.PositiveInfinity : 0.0);
+            sb.AppendFormat("{0,-3}: {1}W {2}L ({3:F0}% WR)  net {4}  PF {5}\n",
+                             label, wins, losses, wr, net.ToString("+$0.00;-$0.00;$0.00"),
+                             double.IsInfinity(pf) ? "inf" : pf.ToString("F2"));
         }
 
         private void Step(Setup s, int i)
@@ -584,14 +747,7 @@ namespace NinjaTrader.NinjaScript.Indicators
         private void Triggered(Setup s, int i)
         {
             s.Phase = Done;
-
-            // "triggered" above is already exactly "price traded through the entry
-            // price" (SB extreme +/-1t) -- on a tick grid, Beyond() becoming true
-            // means by at least one full tick. Open the 4t-scalp simulation here.
-            double entryPx  = OppSide(s.PbIdx, s.Dir) + s.Dir * TickSize;
-            double stopPx   = PbSide(s.PbIdx, s.Dir) - s.Dir * TickSize;
-            double targetPx = entryPx + s.Dir * 5 * TickSize;   // entry + 4t target + 1t through-fill
-            openTrades.Add(new OpenTrade { Id = s.Id, Dir = s.Dir, AnchorIdx = s.PbIdx, EntryPx = entryPx, StopPx = stopPx, TargetPx = targetPx, Snap = Detach(s) });
+            OpenTradeFrom(s.PbIdx, s.Dir, Fl2Name(s.Dir), s.Id, Detach(s));
 
             bool keep = !TrendFilterOn || IsCountertrend(s.Dir, s.PbIdx);
             if (ShowTrendMarker && TrendFilterOn)
@@ -994,24 +1150,50 @@ namespace NinjaTrader.NinjaScript.Indicators
         // old-colored label in place rather than adding a second one.
         private void DrawLabel(Setup s, string n, int idx, Brush textBrushOverride = null)
         {
-            string text = (s.Dir > 0 ? "fL" : "fH") + n;
             if (n == "1") s.Fl1LabelIdx = idx; else s.Fl2LabelIdx = idx;
 
-            // A resolved 4t-scalp outcome (see CheckOpenTrades) always wins over
-            // any other override -- the two are mutually exclusive in practice
-            // (a setup that fails before Triggered() never gets a tradeOutcome
+            // A resolved scalp outcome (see ResolveTrade) always wins over any
+            // other override -- the two are mutually exclusive in practice (a
+            // setup that fails before Triggered() never gets a tradeOutcome
             // entry, and a triggered setup's Phase is Done so HandleFailedSetup
-            // never fires for it), but outcome is checked first regardless.
-            Brush brush = textBrushOverride;
-            Brush outcome;
-            if (n == "2" && tradeOutcome.TryGetValue(s.Id, out outcome))
-                brush = outcome;
+            // never fires for it). Colors the label's BACKGROUND, not its text.
+            Brush outcome = null;
+            bool  hasOutcome = n == "2" && tradeOutcome.TryGetValue(s.Id, out outcome);
+
+            if (ArrowOnlyMode)
+            {
+                // No text labels at all in this mode -- f1 isn't the tradeable
+                // signal, so it gets nothing; f2 gets a plain arrow under (bull)
+                // or over (bear) the SB instead of the "fL2"/"fH2" text box.
+                RemoveDrawObject("EFL2_" + (s.Dir > 0 ? "fL1" : "fH1") + "_" + s.Id);
+                RemoveDrawObject("EFL2_" + (s.Dir > 0 ? "fL2" : "fH2") + "_" + s.Id);
+                if (n == "2")
+                {
+                    Brush arrowBrush = hasOutcome ? outcome : LabelTextBrush;
+                    double pad = 3 * TickSize;
+                    double y   = PbSide(idx, s.Dir) + (s.Dir > 0 ? -pad : pad);
+                    if (s.Dir > 0)
+                        Draw.ArrowUp(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, arrowBrush);
+                    else
+                        Draw.ArrowDown(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, arrowBrush);
+                }
+                MarkMicro(s, n, idx);
+                if (OnlyLastSetupLiveSession && !restoringSession)
+                    TrackSessionSetup(s);
+                return;
+            }
+
+            RemoveDrawObject("EFL2_arrow_" + s.Id);   // clean up a leftover arrow if the mode was just turned off
+            string text    = (s.Dir > 0 ? "fL" : "fH") + n;
+            Brush  bgBrush = n == "1" ? LabelFillBrush : Label2FillBrush;
+            if (hasOutcome)
+                bgBrush = outcome;
 
             Draw.Text(this, "EFL2_" + text + "_" + s.Id, false, text,
                       CurrentBar - idx, PbSide(idx, s.Dir),
                       s.Dir > 0 ? -LabelOffset : LabelOffset,
-                      brush ?? LabelTextBrush, labelFont, TextAlignment.Center,
-                      LabelOutlineBrush, n == "1" ? LabelFillBrush : Label2FillBrush, LabelFillOpacity);
+                      textBrushOverride ?? LabelTextBrush, labelFont, TextAlignment.Center,
+                      LabelOutlineBrush, bgBrush, LabelFillOpacity);
             MarkMicro(s, n, idx);
             if (OnlyLastSetupLiveSession && !restoringSession)
                 TrackSessionSetup(s);
@@ -1037,7 +1219,7 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             if (!ShowMicro)
                 return;
-            bool seekingFl1 = s.Phase == SeekPb || s.Phase == Pb1;
+            bool seekingFl1 = ShowFl1 && (s.Phase == SeekPb || s.Phase == Pb1);   // f2-only view: no (fL1) micro marks either
             bool seekingFl2 = s.Phase == SeekL2 || s.Phase == Signal2;
             if (!seekingFl1 && !seekingFl2)
                 return;
@@ -1077,6 +1259,11 @@ namespace NinjaTrader.NinjaScript.Indicators
                           CurrentBar - k, p, d > 0 ? -MicroLabelOffset : MicroLabelOffset,
                           MicroTextBrush, labelFont, TextAlignment.Center,
                           Brushes.Goldenrod, MicroFillBrush, 100);
+
+            // Also run its own scalp simulation (logged under "mDB"/"mDT" in the
+            // trade tile) -- synthetic negative id so it can never collide with
+            // (or accidentally recolor) a real fL2/fH2 setup's label.
+            OpenTradeFrom(k, d, d > 0 ? "mDB" : "mDT", --microTradeCounter, null);
         }
 
         // micro double bottom / top before the fL1/fL2 bar idx: two adjacent bars with the same low
@@ -1426,6 +1613,46 @@ namespace NinjaTrader.NinjaScript.Indicators
         [NinjaScriptProperty]
         [Display(Name = "Stats tile position", Order = 2, GroupName = "10. Session stats")]
         public TextPosition StatsTilePosition { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 50)]
+        [Display(Name = "Scalp size (ticks)", Description = "Target distance beyond entry. Fill always requires 1t through on entry/stop/target (this project's fill-realism convention, always on -- not a toggle).", Order = 3, GroupName = "10. Session stats")]
+        public int ScalpTicks { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 50)]
+        [Display(Name = "Max sessions shown in tile", Description = "Older sessions stay fully logged in memory, just not displayed", Order = 4, GroupName = "10. Session stats")]
+        public int MaxSessionsInTile { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "RTH template name", Description = "NT8 Trading Hours template used to classify each trade RTH vs ETH (begin/end + holidays/half-days handled by NT8, not hand-rolled here)", Order = 5, GroupName = "10. Session stats")]
+        public string RthTemplateName { get; set; }
+
+        [XmlIgnore]
+        [Display(Name = "Win background", Order = 6, GroupName = "10. Session stats")]
+        public Brush WinBrush { get; set; }
+
+        [Browsable(false)]
+        public string WinBrushSerializable
+        {
+            get { return Serialize.BrushToString(WinBrush); }
+            set { WinBrush = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "Loss background", Order = 7, GroupName = "10. Session stats")]
+        public Brush LossBrush { get; set; }
+
+        [Browsable(false)]
+        public string LossBrushSerializable
+        {
+            get { return Serialize.BrushToString(LossBrush); }
+            set { LossBrush = Serialize.StringToBrush(value); }
+        }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Arrow-only mode (no text labels)", Description = "Removes every fL1/fH1/fL2/fH2 text label. f1 shows nothing (it isn't the tradeable signal); f2 shows a plain arrow under (bull) / over (bear) the SB instead, colored by win/loss once resolved.", Order = 1, GroupName = "11. Display mode")]
+        public bool ArrowOnlyMode { get; set; }
 
         #endregion
     }
