@@ -99,7 +99,10 @@ namespace NinjaTrader.NinjaScript.Indicators
             public double EntryPx, StopPx, TargetPx;        // through-adjusted fill/trigger levels
             public Setup  Snap;        // only set for fL2/fH2 -- DrawLabel's MarkMicro needs real
                                         // ExtIdx/Fl1TrigIdx/MicroTags, not a bare {Id,Dir} stub; null
-                                        // for mDB/mDT (nothing to recolor, logged/counted only)
+                                        // for mDB/mDT (RecolorMicro handles those instead, see below)
+            public int    ParentSetupId;   // mDB/mDT only -- the setup whose micro tag namespace this is
+            public string MicroPhase;      // mDB/mDT only -- "1" or "2" (which search found it), null for fL2/fH2
+            public double MicroLevel;      // mDB/mDT only -- the pair's price level, for RecolorMicro
         }
 
         private class TradeRecord
@@ -181,12 +184,16 @@ namespace NinjaTrader.NinjaScript.Indicators
         // scoped) so a resolved color survives session-restore redraws.
         private System.Collections.Generic.List<OpenTrade> openTrades;
         private System.Collections.Generic.Dictionary<int, Brush> tradeOutcome;
+        private System.Collections.Generic.Dictionary<string, Brush> microOutcome;   // mDB/mDT win/loss, keyed by the micro draw tag
         private int microTradeCounter;   // synthetic negative OpenTrade.Id source for mDB/mDT
+        private SimpleFont tileFont;
 
         // Every session's trade log (see SessionBucket/DrawStatsTile). A new
         // bucket is pushed at the same session boundary the declutter feature
-        // uses, but independent of whether that feature's toggle is on -- past
-        // buckets are never cleared, only capped in the tile's display (MaxSessionsInTile).
+        // uses, but independent of whether that feature's toggle is on. Only the
+        // LAST (current/live) bucket is ever displayed in the tile -- older ones
+        // stay logged here in memory, just not shown (user call: tile = this
+        // session only).
         private System.Collections.Generic.List<SessionBucket> allSessions;
 
         // RTH/ETH split: same proven SessionIterator+TradingHours idiom as
@@ -267,8 +274,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 
                 ShowSessionStatsTile = true;
                 StatsTilePosition    = TextPosition.TopRight;
+                StatsTileFontSize    = 16;
                 ScalpTicks           = 4;
-                MaxSessionsInTile    = 5;
                 RthTemplateName      = "CME US Index Futures RTH";
                 WinBrush             = Brushes.Lime;
                 LossBrush            = Brushes.Red;
@@ -291,6 +298,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 _sessionIt       = new Data.SessionIterator(Bars);
                 openTrades       = new System.Collections.Generic.List<OpenTrade>();
                 tradeOutcome     = new System.Collections.Generic.Dictionary<int, Brush>();
+                microOutcome     = new System.Collections.Generic.Dictionary<string, Brush>();
                 microTradeCounter = 0;
                 allSessions      = new System.Collections.Generic.List<SessionBucket>();
                 setupCounter  = 0;
@@ -298,6 +306,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 eps           = TickSize * 0.5;
                 soundPath     = Path.Combine(NinjaTrader.Core.Globals.InstallDir, "sounds", AlertSound ?? string.Empty);
                 labelFont     = new SimpleFont("Arial", LabelFontSize) { Bold = true };
+                tileFont      = new SimpleFont("Consolas", StatsTileFontSize) { Bold = false };
                 stripeDoneBrush = Faded(StripeDoneBrush);
                 stripeLiveBrush = Faded(StripeLiveBrush);
 
@@ -455,7 +464,8 @@ namespace NinjaTrader.NinjaScript.Indicators
         // DrawLabel); pass null snap for mDB/mDT (nothing to recolor, log-only)
         // -- those get a synthetic negative id so they can never collide with
         // (or accidentally recolor) a real setup's label.
-        private void OpenTradeFrom(int idx, int dir, string type, int id, Setup snap)
+        private void OpenTradeFrom(int idx, int dir, string type, int id, Setup snap,
+                                    int parentSetupId = 0, string microPhase = null, double microLevel = double.NaN)
         {
             double oppExt = OppSide(idx, dir);
             double pbExt  = PbSide(idx, dir);
@@ -470,19 +480,26 @@ namespace NinjaTrader.NinjaScript.Indicators
                 NomEntry = nomEntry, NomStop = nomStop, NomTarget = nomTarget,
                 EntryPx  = nomEntry  + dir * TickSize,          // +1t through
                 StopPx   = nomStop   - dir * TickSize,          // +1t through
-                TargetPx = nomTarget + dir * TickSize           // +1t through
+                TargetPx = nomTarget + dir * TickSize,          // +1t through
+                ParentSetupId = parentSetupId, MicroPhase = microPhase, MicroLevel = microLevel
             });
         }
 
         // Shared by both resolution paths: recolors the fL2/fH2 label (lime/red
-        // BACKGROUND, not text -- see DrawLabel) when there is one to recolor,
-        // and logs the trade into the current session's bucket.
+        // BACKGROUND, not text -- see DrawLabel) or the mDB/mDT micro box/label
+        // (see RecolorMicro) -- "take the trade" applies equally to both, not
+        // just a silent background simulation -- then logs the trade into the
+        // current session's bucket.
         private void ResolveTrade(OpenTrade t, bool win)
         {
             if (t.Snap != null)
             {
                 tradeOutcome[t.Id] = win ? WinBrush : LossBrush;
                 DrawLabel(t.Snap, "2", t.AnchorIdx);
+            }
+            else if (t.MicroPhase != null)
+            {
+                RecolorMicro(t, win ? WinBrush : LossBrush);
             }
 
             double tickValue = TickSize * Instrument.MasterInstrument.PointValue;
@@ -508,6 +525,30 @@ namespace NinjaTrader.NinjaScript.Indicators
             });
         }
 
+        // Recolors a resolved mDB/mDT micro pattern's box + "(fL1)"/"(fL2)" text
+        // in place (same tag as CheckLiveMicro originally drew, reconstructed
+        // from ParentSetupId/MicroPhase/AnchorIdx(=k)/MicroLevel -- the OpenTrade
+        // itself has no Setup reference to redraw from, by design). The color is
+        // also stashed in microOutcome so MarkMicro's later bulk rescan (real
+        // label confirm, session-restore) redraws this SAME tag with the
+        // resolved color instead of clobbering it back to the plain MicroFillBrush.
+        private void RecolorMicro(OpenTrade t, Brush brush)
+        {
+            string tag = "EFL2_mic_" + (t.Dir > 0 ? "B" : "T") + "_" + t.ParentSetupId + "_" + t.MicroPhase + "_" + t.AnchorIdx;
+            microOutcome[tag] = brush;
+            int k = t.AnchorIdx;
+            double p = t.MicroLevel;
+            Draw.Rectangle(this, tag + "_box", false,
+                           CurrentBar - (k - 2), p,
+                           CurrentBar - (k + 1), p + t.Dir * MicroBoxTicks * TickSize,
+                           Brushes.Transparent, brush, MicroOpacity);
+            if (ShowMicroLabel)
+                Draw.Text(this, tag, false, "(" + (t.Dir > 0 ? "fL" : "fH") + t.MicroPhase + ")",
+                          CurrentBar - k, p, t.Dir > 0 ? -MicroLabelOffset : MicroLabelOffset,
+                          brush, labelFont, TextAlignment.Center,
+                          Brushes.Goldenrod, brush, 100);
+        }
+
         // RTH/ETH membership -- same proven idiom as SessionSRLevelsV10.cs's
         // _rthMembershipIter/ConvertToRthTz (TradingHours-resolved, DST/holiday-
         // aware; deliberately not a hand-rolled HH:mm compare -- see field comment).
@@ -529,45 +570,48 @@ namespace NinjaTrader.NinjaScript.Indicators
             return tRth >= _rthMembershipIter.ActualSessionBegin && tRth <= _rthMembershipIter.ActualSessionEnd;
         }
 
-        // Full trade-log tile: every session gets its own block (newest first,
-        // capped at MaxSessionsInTile -- older sessions stay fully in memory,
-        // just not displayed), each with an All/RTH/ETH summary line followed by
-        // one row per trade (chronological, oldest first within the session):
-        // time, type (fL2/fH2/mDB/mDT), RTH or ETH, W/L, entry/target/stop.
+        // Current-session-only trade log tile (user call: no past sessions shown --
+        // they stay logged in allSessions, just not displayed). ALL/RTH/ETH
+        // summarize the real fL2/fH2 trades only; MICRO is its own broken-out
+        // summary for mDB/mDT so the two populations are never mixed together.
+        // Every trade then gets its own row (chronological), micro ones marked
+        // with a leading "*" in addition to the W/L background color already on
+        // the chart (RecolorMicro) -- "clearly marked", not just logged quietly.
         private void DrawStatsTile()
         {
-            if (!ShowSessionStatsTile)
+            if (!ShowSessionStatsTile || allSessions.Count == 0)
                 return;
 
+            SessionBucket sess = allSessions[allSessions.Count - 1];
             System.Text.StringBuilder sb = new System.Text.StringBuilder();
-            int shown = 0;
-            for (int si = allSessions.Count - 1; si >= 0 && shown < Math.Max(1, MaxSessionsInTile); si--, shown++)
+            sb.AppendFormat("=== {0:yyyy-MM-dd} (live) ===\n", sess.SessionDate);
+            AppendBucketSummary(sb, "ALL",   sess.Trades, null,  false);
+            AppendBucketSummary(sb, "RTH",   sess.Trades, true,  false);
+            AppendBucketSummary(sb, "ETH",   sess.Trades, false, false);
+            AppendBucketSummary(sb, "MICRO", sess.Trades, null,  true);
+            sb.Append("\n");
+            foreach (TradeRecord r in sess.Trades)
             {
-                SessionBucket sess = allSessions[si];
-                bool isLive = si == allSessions.Count - 1;
-                sb.AppendFormat("=== {0:yyyy-MM-dd}{1} ===\n", sess.SessionDate, isLive ? " (live)" : "");
-                AppendBucketSummary(sb, "ALL", sess.Trades, null);
-                AppendBucketSummary(sb, "RTH", sess.Trades, true);
-                AppendBucketSummary(sb, "ETH", sess.Trades, false);
-                foreach (TradeRecord r in sess.Trades)
-                    sb.AppendFormat("  {0:HH:mm:ss} {1,-3} {2}  {3}  E={4} T={5} S={6}  {7}\n",
-                                    r.Time, r.Type, r.Rth ? "RTH" : "ETH", r.Win ? "WIN " : "LOSS",
-                                    Instrument.MasterInstrument.FormatPrice(r.EntryPx),
-                                    Instrument.MasterInstrument.FormatPrice(r.TargetPx),
-                                    Instrument.MasterInstrument.FormatPrice(r.StopPx),
-                                    r.Pnl.ToString("+$0.00;-$0.00"));
+                bool isMicro = r.Type == "mDB" || r.Type == "mDT";
+                sb.AppendFormat("{0}{1:HH:mm:ss} {2,-4} {3}  {4,-4}  E={5} T={6} S={7}  {8}\n",
+                                isMicro ? "* " : "  ", r.Time, r.Type, r.Rth ? "RTH" : "ETH",
+                                r.Win ? "WIN" : "LOSS",
+                                Instrument.MasterInstrument.FormatPrice(r.EntryPx),
+                                Instrument.MasterInstrument.FormatPrice(r.TargetPx),
+                                Instrument.MasterInstrument.FormatPrice(r.StopPx),
+                                r.Pnl.ToString("+$0.00;-$0.00"));
             }
-            if (allSessions.Count > MaxSessionsInTile)
-                sb.AppendFormat("... {0} earlier session(s) not shown\n", allSessions.Count - MaxSessionsInTile);
 
             Draw.TextFixed(this, "EFL2_stats_tile", sb.ToString(), StatsTilePosition,
-                           Brushes.White, labelFont,
-                           Brushes.DimGray, new SolidColorBrush(Color.FromArgb(200, 20, 24, 29)), 80);
+                           Brushes.White, tileFont,
+                           Brushes.DimGray, new SolidColorBrush(Color.FromArgb(220, 15, 18, 22)), 90);
         }
 
         // rthFilter: null = all trades, true = RTH only, false = ETH only.
+        // microFilter: null = don't care, true = mDB/mDT only, false = fL2/fH2 only.
         private void AppendBucketSummary(System.Text.StringBuilder sb, string label,
-                                          System.Collections.Generic.List<TradeRecord> trades, bool? rthFilter)
+                                          System.Collections.Generic.List<TradeRecord> trades,
+                                          bool? rthFilter, bool? microFilter)
         {
             int wins = 0, losses = 0;
             double grossWin = 0, grossLoss = 0, net = 0;
@@ -575,13 +619,16 @@ namespace NinjaTrader.NinjaScript.Indicators
             {
                 if (rthFilter.HasValue && r.Rth != rthFilter.Value)
                     continue;
+                bool isMicro = r.Type == "mDB" || r.Type == "mDT";
+                if (microFilter.HasValue && isMicro != microFilter.Value)
+                    continue;
                 if (r.Win) { wins++; grossWin += r.Pnl; } else { losses++; grossLoss += -r.Pnl; }
                 net += r.Pnl;
             }
             int    total = wins + losses;
             double wr    = total > 0 ? 100.0 * wins / total : 0.0;
             double pf    = grossLoss > 0 ? grossWin / grossLoss : (grossWin > 0 ? double.PositiveInfinity : 0.0);
-            sb.AppendFormat("{0,-3}: {1}W {2}L ({3:F0}% WR)  net {4}  PF {5}\n",
+            sb.AppendFormat("{0,-5}: {1}W {2}L ({3:F0}% WR)  net {4}  PF {5}\n",
                              label, wins, losses, wr, net.ToString("+$0.00;-$0.00;$0.00"),
                              double.IsInfinity(pf) ? "inf" : pf.ToString("F2"));
         }
@@ -1263,7 +1310,7 @@ namespace NinjaTrader.NinjaScript.Indicators
             // Also run its own scalp simulation (logged under "mDB"/"mDT" in the
             // trade tile) -- synthetic negative id so it can never collide with
             // (or accidentally recolor) a real fL2/fH2 setup's label.
-            OpenTradeFrom(k, d, d > 0 ? "mDB" : "mDT", --microTradeCounter, null);
+            OpenTradeFrom(k, d, d > 0 ? "mDB" : "mDT", --microTradeCounter, null, s.Id, n, p);
         }
 
         // micro double bottom / top before the fL1/fL2 bar idx: two adjacent bars with the same low
@@ -1309,10 +1356,19 @@ namespace NinjaTrader.NinjaScript.Indicators
                 string tag = prefix + k;
                 s.MicroTags.Add(tag);
                 if (n == "1") s.HasMicroFl1 = true; else s.HasMicroFl2 = true;
+
+                // A resolved win/loss (RecolorMicro) always wins over the plain
+                // MicroFillBrush -- otherwise this bulk rescan (real label
+                // confirm, session-restore) would clobber the outcome color
+                // back to yellow the next time it redraws this same tag.
+                Brush boxBrush;
+                if (!microOutcome.TryGetValue(tag, out boxBrush))
+                    boxBrush = MicroFillBrush;
+
                 Draw.Rectangle(this, tag + "_box", false,
                                CurrentBar - (k - 2), p,                // one bar left of the pair
                                CurrentBar - (k + 1), p + d * MicroBoxTicks * TickSize,   // one bar right of the pair
-                               Brushes.Transparent, MicroFillBrush, MicroOpacity);
+                               Brushes.Transparent, boxBrush, MicroOpacity);
                 // Labeled by WHICH search found it (n = "1" between the extreme
                 // and fL1, "2" between fL1 and fL2) using the same fL/fH + n
                 // naming as the real labels, in parens -- e.g. "(fH2)" -- since
@@ -1325,7 +1381,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                     Draw.Text(this, tag, false, "(" + (d > 0 ? "fL" : "fH") + n + ")",
                               CurrentBar - k, p, d > 0 ? -MicroLabelOffset : MicroLabelOffset,
                               MicroTextBrush, labelFont, TextAlignment.Center,
-                              Brushes.Goldenrod, MicroFillBrush, 100);
+                              Brushes.Goldenrod, boxBrush, 100);
             }
         }
 
@@ -1615,14 +1671,14 @@ namespace NinjaTrader.NinjaScript.Indicators
         public TextPosition StatsTilePosition { get; set; }
 
         [NinjaScriptProperty]
-        [Range(1, 50)]
-        [Display(Name = "Scalp size (ticks)", Description = "Target distance beyond entry. Fill always requires 1t through on entry/stop/target (this project's fill-realism convention, always on -- not a toggle).", Order = 3, GroupName = "10. Session stats")]
-        public int ScalpTicks { get; set; }
+        [Range(8, 36)]
+        [Display(Name = "Stats tile font size", Description = "Consolas (monospace, for column alignment)", Order = 3, GroupName = "10. Session stats")]
+        public int StatsTileFontSize { get; set; }
 
         [NinjaScriptProperty]
         [Range(1, 50)]
-        [Display(Name = "Max sessions shown in tile", Description = "Older sessions stay fully logged in memory, just not displayed", Order = 4, GroupName = "10. Session stats")]
-        public int MaxSessionsInTile { get; set; }
+        [Display(Name = "Scalp size (ticks)", Description = "Target distance beyond entry. Fill always requires 1t through on entry/stop/target (this project's fill-realism convention, always on -- not a toggle).", Order = 4, GroupName = "10. Session stats")]
+        public int ScalpTicks { get; set; }
 
         [NinjaScriptProperty]
         [Display(Name = "RTH template name", Description = "NT8 Trading Hours template used to classify each trade RTH vs ETH (begin/end + holidays/half-days handled by NT8, not hand-rolled here)", Order = 5, GroupName = "10. Session stats")]
