@@ -282,6 +282,16 @@ namespace NinjaTrader.NinjaScript.Indicators
                 ProcessClosedBar(CurrentBar - 1);
             }
 
+            // Tick-exact scalp resolution: live and tick-replay both fire this
+            // method on every actual trade price, in true chronological order,
+            // so whichever level (stop/target) a trade's price crosses FIRST is
+            // resolved correctly with zero same-bar ambiguity -- no IBS guess
+            // needed. Plain (non-tick-replay) historical bars never reach here
+            // (OnBarUpdate only fires once per bar then), so they still fall
+            // back to CheckOpenTrades' bar-aggregate + IBS tie-break below.
+            if ((Bars.IsTickReplay || State == State.Realtime) && openTrades.Count > 0)
+                CheckOpenTradesTick(Close[0]);
+
             if (State == State.Realtime && CurrentBar > ExtremeLookback)
             {
                 TrackBreakOrder();
@@ -321,13 +331,33 @@ namespace NinjaTrader.NinjaScript.Indicators
             DrawStatsTile();
         }
 
-        // Resolves every open 4t-scalp simulation against bar i's range. A bar
-        // that touches both stop and target gets the same close-position (IBS)
-        // tie-break already used elsewhere in this file for outside-bar order
-        // (PullbackFirst) -- there is no per-tick order tracking for arbitrary
-        // stop/target price levels (unlike that one pullback-vs-breakout case),
-        // so this is an approximation, not a tick-exact fill order, on the rare
-        // bar where both levels trade in the same bar.
+        // Tick-exact resolution (live + tick replay, see the OnBarUpdate call
+        // site): called on every actual traded price, in true chronological
+        // order, so a single tick can cross at most one of stop/target -- never
+        // both -- and whichever one it is IS the real fill order, no guessing.
+        private void CheckOpenTradesTick(double price)
+        {
+            for (int k = openTrades.Count - 1; k >= 0; k--)
+            {
+                OpenTrade t = openTrades[k];
+                bool hitStop   = t.Dir > 0 ? price <= t.StopPx   + eps : price >= t.StopPx   - eps;
+                bool hitTarget = t.Dir > 0 ? price >= t.TargetPx - eps : price <= t.TargetPx + eps;
+                if (!hitStop && !hitTarget)
+                    continue;
+                ResolveTrade(t, hitTarget);
+                openTrades.RemoveAt(k);
+            }
+        }
+
+        // Resolves every open 4t-scalp simulation still open against bar i's
+        // range. This only ever runs for genuinely non-tick-replay historical
+        // bars -- live and tick-replay data resolves every trade tick-exactly
+        // in CheckOpenTradesTick above well before its bar even closes. A bar
+        // that touches both stop and target here gets the same close-position
+        // (IBS) tie-break already used elsewhere in this file for outside-bar
+        // order (PullbackFirst) -- there is no per-tick price stream at all for
+        // plain historical bars, so this is the best available approximation,
+        // not a tick-exact fill order.
         private void CheckOpenTrades(int i)
         {
             for (int k = openTrades.Count - 1; k >= 0; k--)
@@ -351,23 +381,29 @@ namespace NinjaTrader.NinjaScript.Indicators
                     win = hitTarget;
                 }
 
-                tradeOutcome[t.Id] = win ? Brushes.Lime : Brushes.Red;
-                DrawLabel(t.Snap, "2", t.AnchorIdx);
-
-                double tickValue = TickSize * Instrument.MasterInstrument.PointValue;
-                if (win)
-                {
-                    sessWins++;
-                    sessPnl += 4 * tickValue;
-                }
-                else
-                {
-                    sessLosses++;
-                    double riskTicks = Math.Abs(t.EntryPx - t.StopPx) / TickSize;
-                    sessPnl -= riskTicks * tickValue;
-                }
-
+                ResolveTrade(t, win);
                 openTrades.RemoveAt(k);
+            }
+        }
+
+        // Shared by both resolution paths: recolors the fL2/fH2 label (lime/red)
+        // and updates the running session W/L/$ tile.
+        private void ResolveTrade(OpenTrade t, bool win)
+        {
+            tradeOutcome[t.Id] = win ? Brushes.Lime : Brushes.Red;
+            DrawLabel(t.Snap, "2", t.AnchorIdx);
+
+            double tickValue = TickSize * Instrument.MasterInstrument.PointValue;
+            if (win)
+            {
+                sessWins++;
+                sessPnl += 4 * tickValue;
+            }
+            else
+            {
+                sessLosses++;
+                double riskTicks = Math.Abs(t.EntryPx - t.StopPx) / TickSize;
+                sessPnl -= riskTicks * tickValue;
             }
         }
 
