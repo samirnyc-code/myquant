@@ -1216,13 +1216,23 @@ namespace NinjaTrader.NinjaScript.Indicators
                 RemoveDrawObject("EFL2_" + (s.Dir > 0 ? "fL2" : "fH2") + "_" + s.Id);
                 if (n == "2")
                 {
-                    Brush arrowBrush = hasOutcome ? outcome : LabelTextBrush;
-                    double pad = 3 * TickSize;
-                    double y   = PbSide(idx, s.Dir) + (s.Dir > 0 ? -pad : pad);
-                    if (s.Dir > 0)
-                        Draw.ArrowUp(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, arrowBrush);
+                    // No arrow at all until the trade actually resolves -- a
+                    // pending/still-open trigger (walk-forward pre-resolution,
+                    // or the gap between Triggered() and ResolveTrade) shows
+                    // nothing, not a "pending" black arrow.
+                    if (hasOutcome)
+                    {
+                        double pad = 3 * TickSize;
+                        double y   = PbSide(idx, s.Dir) + (s.Dir > 0 ? -pad : pad);
+                        if (s.Dir > 0)
+                            Draw.ArrowUp(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, outcome);
+                        else
+                            Draw.ArrowDown(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, outcome);
+                    }
                     else
-                        Draw.ArrowDown(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, arrowBrush);
+                    {
+                        RemoveDrawObject("EFL2_arrow_" + s.Id);
+                    }
                 }
                 MarkMicro(s, n, idx);
                 if (OnlyLastSetupLiveSession && !restoringSession)
