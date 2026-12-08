@@ -276,6 +276,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 StatsTilePosition    = TextPosition.TopRight;
                 StatsTileFontSize    = 16;
                 ScalpTicks           = 4;
+                MaxSessionsInTile    = 5;
                 RthTemplateName      = "CME US Index Futures RTH";
                 WinBrush             = Brushes.Lime;
                 LossBrush            = Brushes.Red;
@@ -570,42 +571,45 @@ namespace NinjaTrader.NinjaScript.Indicators
             return tRth >= _rthMembershipIter.ActualSessionBegin && tRth <= _rthMembershipIter.ActualSessionEnd;
         }
 
-        // Current-session-only trade log tile (user call: no past sessions shown --
-        // they stay logged in allSessions, just not displayed). ALL/RTH/ETH
-        // summarize the real fL2/fH2 trades only; MICRO is its own broken-out
-        // summary for mDB/mDT so the two populations are never mixed together.
-        // Every trade then gets its own row (chronological), micro ones marked
-        // with a leading "*" in addition to the W/L background color already on
-        // the chart (RecolorMicro) -- "clearly marked", not just logged quietly.
+        // Every session gets its own block, newest (live) first, capped at
+        // MaxSessionsInTile -- older sessions beyond the cap stay fully logged
+        // in allSessions, just not displayed. ALL/RTH/ETH are genuinely all-
+        // inclusive (fL2/fH2 + mDB/mDT combined) so they reconcile with the full
+        // trade list printed right below each one; MICRO is an additional
+        // informational breakout, not an exclusion. Every trade gets its own row
+        // (chronological), micro ones marked with a leading "*" in addition to
+        // the W/L background color already on the chart (RecolorMicro).
         private void DrawStatsTile()
         {
             if (!ShowSessionStatsTile || allSessions.Count == 0)
                 return;
 
-            SessionBucket sess = allSessions[allSessions.Count - 1];
             System.Text.StringBuilder sb = new System.Text.StringBuilder();
-            sb.AppendFormat("=== {0:yyyy-MM-dd} (live) ===\n", sess.SessionDate);
-            // ALL/RTH/ETH are genuinely all-inclusive (fL2/fH2 + mDB/mDT combined)
-            // so they reconcile with the full trade list printed right below --
-            // MICRO is an additional informational breakout, not an exclusion
-            // (it used to filter micro OUT of ALL/RTH/ETH, which silently didn't
-            // match the "*" rows sitting right there in the same tile).
-            AppendBucketSummary(sb, "ALL",   sess.Trades, null,  null);
-            AppendBucketSummary(sb, "RTH",   sess.Trades, true,  null);
-            AppendBucketSummary(sb, "ETH",   sess.Trades, false, null);
-            AppendBucketSummary(sb, "MICRO", sess.Trades, null,  true);
-            sb.Append("\n");
-            foreach (TradeRecord r in sess.Trades)
+            int shown = 0;
+            for (int si = allSessions.Count - 1; si >= 0 && shown < Math.Max(1, MaxSessionsInTile); si--, shown++)
             {
-                bool isMicro = r.Type == "mDB" || r.Type == "mDT";
-                sb.AppendFormat("{0}{1:HH:mm:ss} {2,-4} {3}  {4,-4}  E={5} T={6} S={7}  {8}\n",
-                                isMicro ? "* " : "  ", r.Time, r.Type, r.Rth ? "RTH" : "ETH",
-                                r.Win ? "WIN" : "LOSS",
-                                Instrument.MasterInstrument.FormatPrice(r.EntryPx),
-                                Instrument.MasterInstrument.FormatPrice(r.TargetPx),
-                                Instrument.MasterInstrument.FormatPrice(r.StopPx),
-                                r.Pnl.ToString("+$0.00;-$0.00"));
+                SessionBucket sess = allSessions[si];
+                bool isLive = si == allSessions.Count - 1;
+                sb.AppendFormat("=== {0:yyyy-MM-dd}{1} ===\n", sess.SessionDate, isLive ? " (live)" : "");
+                AppendBucketSummary(sb, "ALL",   sess.Trades, null,  null);
+                AppendBucketSummary(sb, "RTH",   sess.Trades, true,  null);
+                AppendBucketSummary(sb, "ETH",   sess.Trades, false, null);
+                AppendBucketSummary(sb, "MICRO", sess.Trades, null,  true);
+                foreach (TradeRecord r in sess.Trades)
+                {
+                    bool isMicro = r.Type == "mDB" || r.Type == "mDT";
+                    sb.AppendFormat("{0}{1:HH:mm:ss} {2,-4} {3}  {4,-4}  E={5} T={6} S={7}  {8}\n",
+                                    isMicro ? "* " : "  ", r.Time, r.Type, r.Rth ? "RTH" : "ETH",
+                                    r.Win ? "WIN" : "LOSS",
+                                    Instrument.MasterInstrument.FormatPrice(r.EntryPx),
+                                    Instrument.MasterInstrument.FormatPrice(r.TargetPx),
+                                    Instrument.MasterInstrument.FormatPrice(r.StopPx),
+                                    r.Pnl.ToString("+$0.00;-$0.00"));
+                }
+                sb.Append("\n");
             }
+            if (allSessions.Count > MaxSessionsInTile)
+                sb.AppendFormat("... {0} earlier session(s) not shown\n", allSessions.Count - MaxSessionsInTile);
 
             Draw.TextFixed(this, "EFL2_stats_tile", sb.ToString(), StatsTilePosition,
                            Brushes.White, tileFont,
@@ -1703,7 +1707,12 @@ namespace NinjaTrader.NinjaScript.Indicators
         public int ScalpTicks { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "RTH template name", Description = "NT8 Trading Hours template used to classify each trade RTH vs ETH (begin/end + holidays/half-days handled by NT8, not hand-rolled here)", Order = 5, GroupName = "10. Session stats")]
+        [Range(1, 50)]
+        [Display(Name = "Max sessions shown in tile", Description = "Older sessions stay fully logged in memory, just not displayed", Order = 6, GroupName = "10. Session stats")]
+        public int MaxSessionsInTile { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "RTH template name", Description = "NT8 Trading Hours template used to classify each trade RTH vs ETH (begin/end + holidays/half-days handled by NT8, not hand-rolled here)", Order = 7, GroupName = "10. Session stats")]
         public string RthTemplateName { get; set; }
 
         [XmlIgnore]
