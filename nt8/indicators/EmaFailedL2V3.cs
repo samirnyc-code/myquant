@@ -276,7 +276,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 StatsTilePosition    = TextPosition.TopRight;
                 StatsTileFontSize    = 16;
                 ScalpTicks           = 4;
-                MaxSessionsInTile    = 5;
+                MaxSessionsInTile    = 4;
                 RthTemplateName      = "CME US Index Futures RTH";
                 WinBrush             = Brushes.Lime;
                 LossBrush            = Brushes.Red;
@@ -571,25 +571,39 @@ namespace NinjaTrader.NinjaScript.Indicators
             return tRth >= _rthMembershipIter.ActualSessionBegin && tRth <= _rthMembershipIter.ActualSessionEnd;
         }
 
-        // Every session gets its own block, newest (live) first, capped at
-        // MaxSessionsInTile -- older sessions beyond the cap stay fully logged
-        // in allSessions, just not displayed. ALL/RTH/ETH are genuinely all-
-        // inclusive (fL2/fH2 + mDB/mDT combined) so they reconcile with the full
-        // trade list printed right below each one; MICRO is an additional
-        // informational breakout, not an exclusion. Every trade gets its own row
-        // (chronological), micro ones marked with a leading "*" in addition to
-        // the W/L background color already on the chart (RecolorMicro).
+        // NT8's Draw.TextFixed only has 4 fixed corner anchors -- there is no
+        // way to stack an arbitrary number of independent floating panels, so
+        // "each session its own tile" caps out at 4 simultaneous ones, one per
+        // corner (MaxSessionsInTile beyond 4 has no effect). StatsTilePosition
+        // is the LIVE session's corner; the other 3 corners auto-fill with
+        // progressively older sessions in a fixed rotation starting from it.
+        // ALL/RTH/ETH are genuinely all-inclusive (fL2/fH2 + mDB/mDT combined)
+        // so they reconcile with the trade list in that same tile; MICRO is an
+        // additional informational breakout, not an exclusion.
+        private static readonly TextPosition[] TileCorners =
+            { TextPosition.TopLeft, TextPosition.TopRight, TextPosition.BottomLeft, TextPosition.BottomRight };
+
         private void DrawStatsTile()
         {
-            if (!ShowSessionStatsTile || allSessions.Count == 0)
-                return;
+            RemoveDrawObject("EFL2_stats_tile");   // old single-tile tag name, pre-multi-corner
 
-            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            if (!ShowSessionStatsTile || allSessions.Count == 0)
+            {
+                for (int k = 0; k < TileCorners.Length; k++)
+                    RemoveDrawObject("EFL2_stats_tile_" + k);
+                return;
+            }
+
+            int start = Array.IndexOf(TileCorners, StatsTilePosition);
+            if (start < 0) start = 0;
+
             int shown = 0;
-            for (int si = allSessions.Count - 1; si >= 0 && shown < Math.Max(1, MaxSessionsInTile); si--, shown++)
+            int maxShow = Math.Min(TileCorners.Length, Math.Max(1, MaxSessionsInTile));
+            for (int si = allSessions.Count - 1; si >= 0 && shown < maxShow; si--, shown++)
             {
                 SessionBucket sess = allSessions[si];
                 bool isLive = si == allSessions.Count - 1;
+                System.Text.StringBuilder sb = new System.Text.StringBuilder();
                 sb.AppendFormat("=== {0:yyyy-MM-dd}{1} ===\n", sess.SessionDate, isLive ? " (live)" : "");
                 AppendBucketSummary(sb, "ALL",   sess.Trades, null,  null);
                 AppendBucketSummary(sb, "RTH",   sess.Trades, true,  null);
@@ -606,14 +620,14 @@ namespace NinjaTrader.NinjaScript.Indicators
                                     Instrument.MasterInstrument.FormatPrice(r.StopPx),
                                     r.Pnl.ToString("+$0.00;-$0.00"));
                 }
-                sb.Append("\n");
-            }
-            if (allSessions.Count > MaxSessionsInTile)
-                sb.AppendFormat("... {0} earlier session(s) not shown\n", allSessions.Count - MaxSessionsInTile);
 
-            Draw.TextFixed(this, "EFL2_stats_tile", sb.ToString(), StatsTilePosition,
-                           Brushes.White, tileFont,
-                           Brushes.DimGray, new SolidColorBrush(Color.FromArgb(220, 15, 18, 22)), 90);
+                TextPosition corner = TileCorners[(start + shown) % TileCorners.Length];
+                Draw.TextFixed(this, "EFL2_stats_tile_" + shown, sb.ToString(), corner,
+                               Brushes.White, tileFont,
+                               Brushes.DimGray, new SolidColorBrush(Color.FromArgb(220, 15, 18, 22)), 90);
+            }
+            for (int k = shown; k < TileCorners.Length; k++)
+                RemoveDrawObject("EFL2_stats_tile_" + k);
         }
 
         // rthFilter: null = all trades, true = RTH only, false = ETH only.
@@ -1707,8 +1721,8 @@ namespace NinjaTrader.NinjaScript.Indicators
         public int ScalpTicks { get; set; }
 
         [NinjaScriptProperty]
-        [Range(1, 50)]
-        [Display(Name = "Max sessions shown in tile", Description = "Older sessions stay fully logged in memory, just not displayed", Order = 6, GroupName = "10. Session stats")]
+        [Range(1, 4)]
+        [Display(Name = "Max sessions shown (separate tiles)", Description = "One tile per session, one per screen corner -- NT8's Draw.TextFixed only has 4 corners, so this is capped at 4. Older sessions beyond this stay fully logged in memory, just not displayed.", Order = 6, GroupName = "10. Session stats")]
         public int MaxSessionsInTile { get; set; }
 
         [NinjaScriptProperty]
