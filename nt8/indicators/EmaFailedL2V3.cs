@@ -585,9 +585,14 @@ namespace NinjaTrader.NinjaScript.Indicators
             SessionBucket sess = allSessions[allSessions.Count - 1];
             System.Text.StringBuilder sb = new System.Text.StringBuilder();
             sb.AppendFormat("=== {0:yyyy-MM-dd} (live) ===\n", sess.SessionDate);
-            AppendBucketSummary(sb, "ALL",   sess.Trades, null,  false);
-            AppendBucketSummary(sb, "RTH",   sess.Trades, true,  false);
-            AppendBucketSummary(sb, "ETH",   sess.Trades, false, false);
+            // ALL/RTH/ETH are genuinely all-inclusive (fL2/fH2 + mDB/mDT combined)
+            // so they reconcile with the full trade list printed right below --
+            // MICRO is an additional informational breakout, not an exclusion
+            // (it used to filter micro OUT of ALL/RTH/ETH, which silently didn't
+            // match the "*" rows sitting right there in the same tile).
+            AppendBucketSummary(sb, "ALL",   sess.Trades, null,  null);
+            AppendBucketSummary(sb, "RTH",   sess.Trades, true,  null);
+            AppendBucketSummary(sb, "ETH",   sess.Trades, false, null);
             AppendBucketSummary(sb, "MICRO", sess.Trades, null,  true);
             sb.Append("\n");
             foreach (TradeRecord r in sess.Trades)
@@ -627,10 +632,17 @@ namespace NinjaTrader.NinjaScript.Indicators
             }
             int    total = wins + losses;
             double wr    = total > 0 ? 100.0 * wins / total : 0.0;
-            double pf    = grossLoss > 0 ? grossWin / grossLoss : (grossWin > 0 ? double.PositiveInfinity : 0.0);
+            // 0 trades is undefined, not "0.00" -- that reads as "all losing"
+            // when it actually means "no data", which is its own kind of wrong.
+            string pfText;
+            if (total == 0)
+                pfText = "--";
+            else if (grossLoss > 0)
+                pfText = (grossWin / grossLoss).ToString("F2");
+            else
+                pfText = grossWin > 0 ? "inf" : "0.00";
             sb.AppendFormat("{0,-5}: {1}W {2}L ({3:F0}% WR)  net {4}  PF {5}\n",
-                             label, wins, losses, wr, net.ToString("+$0.00;-$0.00;$0.00"),
-                             double.IsInfinity(pf) ? "inf" : pf.ToString("F2"));
+                             label, wins, losses, wr, net.ToString("+$0.00;-$0.00;$0.00"), pfText);
         }
 
         private void Step(Setup s, int i)
