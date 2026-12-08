@@ -1721,8 +1721,8 @@ namespace NinjaTrader.NinjaScript.Indicators
         public int ScalpTicks { get; set; }
 
         [NinjaScriptProperty]
-        [Range(1, 4)]
-        [Display(Name = "Max sessions shown (separate tiles)", Description = "One tile per session, one per screen corner -- NT8's Draw.TextFixed only has 4 corners, so this is capped at 4. Older sessions beyond this stay fully logged in memory, just not displayed.", Order = 6, GroupName = "10. Session stats")]
+        [Range(1, 50)]
+        [Display(Name = "Max sessions shown (separate tiles)", Description = "One tile per session, one per screen corner. Actually capped at 4 in code (NT8's Draw.TextFixed only has 4 corners) -- Range stays wide here so a chart/template saved with an older value doesn't fail to load. Older sessions beyond 4 stay fully logged in memory, just not displayed.", Order = 6, GroupName = "10. Session stats")]
         public int MaxSessionsInTile { get; set; }
 
         [NinjaScriptProperty]
