@@ -78,6 +78,25 @@ namespace NinjaTrader.NinjaScript.Indicators
         private const int Signal2 = 4; // fL2 live, walks forward until price goes above it
         private const int Done    = 5;
 
+        // One open 4t-scalp simulation per triggered fL2/fH2. Entry = 1t beyond
+        // the SB's trigger-side extreme (OppSide) -- already exactly where
+        // Triggered() fires, since on a tick grid "beyond" means by at least one
+        // tick. Target = entry + 4t, counted as hit only 1t THROUGH it (this
+        // project's "+1-tick-through" fill-realism convention, see the EFL2 web
+        // research -- touch-fill alone is optimistic), i.e. 6t total from the SB
+        // extreme. Stop = 1t beyond the SB's OTHER (pullback-side) extreme.
+        private class OpenTrade
+        {
+            public int    Id;
+            public int    Dir;
+            public int    AnchorIdx;   // SB bar -- where the fL2/fH2 label sits
+            public double EntryPx;
+            public double StopPx;
+            public double TargetPx;   // the 6t-through level, not the bare 5t touch level
+            public Setup  Snap;       // full clone from Triggered() -- DrawLabel's MarkMicro needs
+                                       // real ExtIdx/Fl1TrigIdx/MicroTags, not a bare {Id,Dir} stub
+        }
+
         private class Setup
         {
             public int    Dir;              // +1 bull (failed lows), -1 bear (failed highs)
@@ -134,6 +153,19 @@ namespace NinjaTrader.NinjaScript.Indicators
         private Data.SessionIterator _sessionIt;
         private System.Collections.Generic.List<Setup> sessionSetups;     // the currently-visible trailing window
         private System.Collections.Generic.List<Setup> sessionAllSetups;  // every setup this session, window or not
+
+        // 4t-scalp win/loss tracking (see OpenTrade). tradeOutcome is keyed by
+        // setup Id and persists for the indicator's whole lifetime (not session-
+        // scoped) so a resolved color survives session-restore redraws.
+        private System.Collections.Generic.List<OpenTrade> openTrades;
+        private System.Collections.Generic.Dictionary<int, Brush> tradeOutcome;
+
+        // Running session W/L/$ tile (see DrawStatsTile). Reset at the same
+        // session boundary the declutter feature uses, but independent of
+        // whether that feature's toggle is on.
+        private int    sessWins;
+        private int    sessLosses;
+        private double sessPnl;
 
         protected override void OnStateChange()
         {
@@ -201,6 +233,9 @@ namespace NinjaTrader.NinjaScript.Indicators
                 OnlyLastSetupLiveSession = true;
                 VisibleSetupsThisSession = 2;
 
+                ShowSessionStatsTile = true;
+                StatsTilePosition    = TextPosition.TopRight;
+
                 AddPlot(Brushes.Blue, "EMA");
                 AddPlot(Brushes.DarkOrange, "TrendEMA");
             }
@@ -215,6 +250,8 @@ namespace NinjaTrader.NinjaScript.Indicators
                 sessionSetups    = new System.Collections.Generic.List<Setup>();
                 sessionAllSetups = new System.Collections.Generic.List<Setup>();
                 _sessionIt       = new Data.SessionIterator(Bars);
+                openTrades       = new System.Collections.Generic.List<OpenTrade>();
+                tradeOutcome     = new System.Collections.Generic.Dictionary<int, Brush>();
                 setupCounter  = 0;
                 lastProcessed = -1;
                 eps           = TickSize * 0.5;
@@ -267,15 +304,87 @@ namespace NinjaTrader.NinjaScript.Indicators
             // Bars.IsFirstBarOfSession is known to misfire mid-session on this
             // platform (see CumulativeDelta.cs's 2026-11-06 fix) -- SessionIterator
             // is the reliable alternative already used elsewhere in nt8/indicators.
-            if (i > 0 && OnlyLastSetupLiveSession && _sessionIt.IsNewSession(Time.GetValueAt(i), true))
+            // Detection itself always runs (not gated by OnlyLastSetupLiveSession)
+            // so the session stats tile resets correctly even with that toggle off.
+            if (i > 0 && _sessionIt.IsNewSession(Time.GetValueAt(i), true))
             {
-                RestoreSessionSetups();
+                if (OnlyLastSetupLiveSession)
+                    RestoreSessionSetups();
+                sessWins = 0; sessLosses = 0; sessPnl = 0.0;
                 _sessionIt.GetNextSession(Time.GetValueAt(i), true);
             }
 
             ProcessDetached(i);              // before the main setups, so a fresh detach is not stepped twice
             if (ShowBull) Step(bull, i);
             if (ShowBear) Step(bear, i);
+            CheckOpenTrades(i);              // after Step, so a trade opened by Triggered() on bar i is checked against bar i too
+            DrawStatsTile();
+        }
+
+        // Resolves every open 4t-scalp simulation against bar i's range. A bar
+        // that touches both stop and target gets the same close-position (IBS)
+        // tie-break already used elsewhere in this file for outside-bar order
+        // (PullbackFirst) -- there is no per-tick order tracking for arbitrary
+        // stop/target price levels (unlike that one pullback-vs-breakout case),
+        // so this is an approximation, not a tick-exact fill order, on the rare
+        // bar where both levels trade in the same bar.
+        private void CheckOpenTrades(int i)
+        {
+            for (int k = openTrades.Count - 1; k >= 0; k--)
+            {
+                OpenTrade t = openTrades[k];
+                double hi = High.GetValueAt(i), lo = Low.GetValueAt(i);
+                bool hitStop   = t.Dir > 0 ? lo <= t.StopPx   + eps : hi >= t.StopPx   - eps;
+                bool hitTarget = t.Dir > 0 ? hi >= t.TargetPx - eps : lo <= t.TargetPx + eps;
+                if (!hitStop && !hitTarget)
+                    continue;
+
+                bool win;
+                if (hitStop && hitTarget)
+                {
+                    double ibs = hi > lo ? (Close.GetValueAt(i) - lo) / (hi - lo) : 0.5;
+                    bool stopFirst = t.Dir > 0 ? ibs > 0.5 : ibs <= 0.5;
+                    win = !stopFirst;
+                }
+                else
+                {
+                    win = hitTarget;
+                }
+
+                tradeOutcome[t.Id] = win ? Brushes.Lime : Brushes.Red;
+                DrawLabel(t.Snap, "2", t.AnchorIdx);
+
+                double tickValue = TickSize * Instrument.MasterInstrument.PointValue;
+                if (win)
+                {
+                    sessWins++;
+                    sessPnl += 4 * tickValue;
+                }
+                else
+                {
+                    sessLosses++;
+                    double riskTicks = Math.Abs(t.EntryPx - t.StopPx) / TickSize;
+                    sessPnl -= riskTicks * tickValue;
+                }
+
+                openTrades.RemoveAt(k);
+            }
+        }
+
+        // Running session W/L/$/WR tile -- resets at the same session boundary
+        // as the declutter feature (ProcessClosedBar), independent of whether
+        // that feature's toggle is on.
+        private void DrawStatsTile()
+        {
+            if (!ShowSessionStatsTile)
+                return;
+            int    total = sessWins + sessLosses;
+            double wr    = total > 0 ? 100.0 * sessWins / total : 0.0;
+            string text  = string.Format("EFL2 session: {0}W {1}L ({2:F0}% WR)   {3}",
+                                          sessWins, sessLosses, wr, sessPnl.ToString("+$0.00;-$0.00;$0.00"));
+            Draw.TextFixed(this, "EFL2_stats_tile", text, StatsTilePosition,
+                           Brushes.White, labelFont,
+                           Brushes.DimGray, new SolidColorBrush(Color.FromArgb(200, 20, 24, 29)), 80);
         }
 
         private void Step(Setup s, int i)
@@ -439,6 +548,15 @@ namespace NinjaTrader.NinjaScript.Indicators
         private void Triggered(Setup s, int i)
         {
             s.Phase = Done;
+
+            // "triggered" above is already exactly "price traded through the entry
+            // price" (SB extreme +/-1t) -- on a tick grid, Beyond() becoming true
+            // means by at least one full tick. Open the 4t-scalp simulation here.
+            double entryPx  = OppSide(s.PbIdx, s.Dir) + s.Dir * TickSize;
+            double stopPx   = PbSide(s.PbIdx, s.Dir) - s.Dir * TickSize;
+            double targetPx = entryPx + s.Dir * 5 * TickSize;   // entry + 4t target + 1t through-fill
+            openTrades.Add(new OpenTrade { Id = s.Id, Dir = s.Dir, AnchorIdx = s.PbIdx, EntryPx = entryPx, StopPx = stopPx, TargetPx = targetPx, Snap = Detach(s) });
+
             bool keep = !TrendFilterOn || IsCountertrend(s.Dir, s.PbIdx);
             if (ShowTrendMarker && TrendFilterOn)
                 DrawTrendMarker(s, i, keep);
@@ -842,10 +960,21 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             string text = (s.Dir > 0 ? "fL" : "fH") + n;
             if (n == "1") s.Fl1LabelIdx = idx; else s.Fl2LabelIdx = idx;
+
+            // A resolved 4t-scalp outcome (see CheckOpenTrades) always wins over
+            // any other override -- the two are mutually exclusive in practice
+            // (a setup that fails before Triggered() never gets a tradeOutcome
+            // entry, and a triggered setup's Phase is Done so HandleFailedSetup
+            // never fires for it), but outcome is checked first regardless.
+            Brush brush = textBrushOverride;
+            Brush outcome;
+            if (n == "2" && tradeOutcome.TryGetValue(s.Id, out outcome))
+                brush = outcome;
+
             Draw.Text(this, "EFL2_" + text + "_" + s.Id, false, text,
                       CurrentBar - idx, PbSide(idx, s.Dir),
                       s.Dir > 0 ? -LabelOffset : LabelOffset,
-                      textBrushOverride ?? LabelTextBrush, labelFont, TextAlignment.Center,
+                      brush ?? LabelTextBrush, labelFont, TextAlignment.Center,
                       LabelOutlineBrush, n == "1" ? LabelFillBrush : Label2FillBrush, LabelFillOpacity);
             MarkMicro(s, n, idx);
             if (OnlyLastSetupLiveSession && !restoringSession)
@@ -1253,6 +1382,14 @@ namespace NinjaTrader.NinjaScript.Indicators
         [Range(1, 20)]
         [Display(Name = "Visible setups (this session)", Description = "How many of the most recent setups stay visible in the still-forming session when the toggle above is on", Order = 2, GroupName = "9. Live-session declutter")]
         public int VisibleSetupsThisSession { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Show session W/L stats tile", Description = "Running count of 4t-scalp wins/losses, win rate, and $ for the current session (resets each new session)", Order = 1, GroupName = "10. Session stats")]
+        public bool ShowSessionStatsTile { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Stats tile position", Order = 2, GroupName = "10. Session stats")]
+        public TextPosition StatsTilePosition { get; set; }
 
         #endregion
     }
