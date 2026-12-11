@@ -842,24 +842,16 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             s.Phase = Done;
 
-            // SB == EB: the signal bar IS this trigger bar. Happens in exactly
-            // one branch -- SecondPullback's same-bar outside-bar completion
-            // (s.PbIdx is set to i at the top of that function, then Triggered
-            // fires if the pullback side broke first within that SAME bar).
-            // SignalStep's own Triggered() call can never hit this -- s.PbIdx
-            // there is always a prior bar, reassigned to i only in the NOT-
-            // triggered branch. This project's own prior EFL2 research already
-            // found this exact shape (entry price AND the trigger decision both
-            // depending on a bar's own not-yet-known range at the moment it
-            // would fire live) and excluded it, not just widened its stop --
-            // see HANDOFF.md's "EB IBS" bug in the success repo. Checkable the
-            // instant Triggered() fires (same bar, no lookahead): skip the
-            // trade entirely. The label/stripe from SecondPullback still drew
-            // (reference only); no scalp simulation, no "triggered" alert, no
-            // CT/WT marker for a trade that was never opened.
-            if (s.PbIdx == i)
-                return;
-
+            // SB == EB (the signal bar is this same trigger bar, via
+            // SecondPullback's same-bar outside-bar completion) is NOT skipped.
+            // An earlier pass excluded this, reasoning from the web backtest's
+            // own causality rule (lib/emaFailedL2.mjs excludes it there because
+            // that backtest has no tick data -- its historical IBS fallback
+            // reads the bar's own not-yet-closed-at-decision-time close). That
+            // reasoning doesn't carry over here: this indicator resolves every
+            // trade tick-by-tick in real chronological order (CheckOpenTradesTick)
+            // once it's open, live or tick-replay -- there is no lookahead
+            // problem in that context. Never filter out a valid trade.
             OpenTradeFrom(s.PbIdx, s.Dir, Fl2Name(s.Dir), s.Id, Detach(s));
 
             bool keep = !TrendFilterOn || IsCountertrend(s.Dir, s.PbIdx);
