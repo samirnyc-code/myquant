@@ -69,6 +69,19 @@ using NinjaTrader.NinjaScript.DrawingTools;
 
 namespace NinjaTrader.NinjaScript.Indicators
 {
+    // Namespace scope, not nested in the class: NT8's own auto-generated
+    // factory-method code (the "#region NinjaScript generated code" block it
+    // appends after compiling) lives in a DIFFERENT class (Indicator) in this
+    // same namespace, and references this type bare in its generated method
+    // signatures -- a nested type isn't visible there without qualifying it,
+    // which that generated code never does. Confirmed the hard way: this
+    // compiled fine in isolation (this repo's own compile-check script does a
+    // simpler build that doesn't go through NT8's full pipeline) but failed
+    // in NT8 itself with CS0246 "ScalpSizeMode could not be found" at every
+    // line of the generated block. Matches how every other enum in nt8/
+    // (BidAskSharedEnums.cs, EAMarketBreadth.cs, etc.) is declared.
+    public enum ScalpSizeMode { FixedTicks, AbrMultiple }
+
     public class EmaFailedL2V3 : Indicator
     {
         private const int Idle    = 0;
@@ -77,8 +90,6 @@ namespace NinjaTrader.NinjaScript.Indicators
         private const int SeekL2  = 3; // fL1 done, waiting for the next pullback bar
         private const int Signal2 = 4; // fL2 live, walks forward until price goes above it
         private const int Done    = 5;
-
-        public enum ScalpSizeMode { FixedTicks, AbrMultiple }
 
         // One open scalp simulation per triggered fL2/fH2 (type "fL2"/"fH2") or
         // live-detected micro DB/DT pattern (type "mDB"/"mDT", see CheckLiveMicro).
