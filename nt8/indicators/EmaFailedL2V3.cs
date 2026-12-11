@@ -298,6 +298,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 ScalpMode            = ScalpSizeMode.FixedTicks;
                 ScalpTicks           = 4;
                 ScalpAbrMultiple     = 1.0;
+                StopAbrMultiple      = 1.0;
                 MaxSessionsInTile    = 4;
                 RthTemplateName      = "CME US Index Futures RTH";
                 WinBrush             = Brushes.Lime;
@@ -488,26 +489,31 @@ namespace NinjaTrader.NinjaScript.Indicators
         // -- those get a synthetic negative id so they can never collide with
         // (or accidentally recolor) a real setup's label.
         private void OpenTradeFrom(int idx, int dir, string type, int id, Setup snap,
-                                    int parentSetupId = 0, string microPhase = null, double microLevel = double.NaN)
+                                    int parentSetupId = 0, string microPhase = null, double microLevel = double.NaN,
+                                    bool sbIsEb = false)
         {
             double oppExt = OppSide(idx, dir);
             double pbExt  = PbSide(idx, dir);
             double scalpTicks = EffectiveScalpTicks(idx);
             double nomEntry  = oppExt + dir * TickSize;
 
-            // Plain 1t beyond the SB, always. An ABR-sized alternative was tried
-            // here for when the anchor bar is itself an outside bar, reasoning
-            // its own range is an outlier -- but by the time OpenTradeFrom runs,
-            // the ONE case that's actually self-referential (SB == the entry bar
-            // itself, Triggered()'s s.PbIdx == i check) never reaches this far at
-            // all anymore (skipped entirely, see Triggered()). Every outside-bar
-            // SB that DOES reach here closed before entry confirmed on a later
-            // bar -- a real, legitimate structural pivot, not an artifact. Sizing
-            // ITS stop off AvgBarRange(idx) (the calmer bars BEFORE the breakout)
-            // could come out tighter than the SB's own real range and clip a
-            // trade that should have run -- confirmed live (a continuation trade
-            // stopped out that clearly shouldn't have been).
-            double nomStop   = pbExt - dir * TickSize;
+            // Plain 1t beyond the SB, UNLESS this is the one genuinely self-
+            // referential case: SB == the entry bar itself (sbIsEb, set only by
+            // Triggered()'s s.PbIdx == i check -- SecondPullback's same-bar
+            // outside-bar completion; SignalStep's own trigger path can never
+            // set this, its SB is always the prior closed bar). THAT bar's own
+            // PbSide is an outlier range (it had to sweep both directions to
+            // complete this way), not a real structural reference, so instead
+            // of 1t beyond it, offset by StopAbrMultiple x AvgBarRange(idx) --
+            // the calmer bars BEFORE it, same principle BreakoutCloseAbr already
+            // uses. Every OTHER outside-bar SB (closed well before a later bar
+            // triggers entry) is a legitimate pivot and keeps the plain 1t stop
+            // -- widening that one too was the bug from the previous attempt
+            // (clipped a valid continuation trade that should have run).
+            double stopTicks = sbIsEb
+                ? Math.Max(1, Math.Round(AvgBarRange(idx) * StopAbrMultiple / TickSize))
+                : 1;
+            double nomStop   = pbExt - dir * stopTicks * TickSize;
             double nomTarget = nomEntry + dir * scalpTicks * TickSize;
 
             openTrades.Add(new OpenTrade
@@ -843,16 +849,15 @@ namespace NinjaTrader.NinjaScript.Indicators
             s.Phase = Done;
 
             // SB == EB (the signal bar is this same trigger bar, via
-            // SecondPullback's same-bar outside-bar completion) is NOT skipped.
-            // An earlier pass excluded this, reasoning from the web backtest's
-            // own causality rule (lib/emaFailedL2.mjs excludes it there because
-            // that backtest has no tick data -- its historical IBS fallback
-            // reads the bar's own not-yet-closed-at-decision-time close). That
-            // reasoning doesn't carry over here: this indicator resolves every
-            // trade tick-by-tick in real chronological order (CheckOpenTradesTick)
-            // once it's open, live or tick-replay -- there is no lookahead
-            // problem in that context. Never filter out a valid trade.
-            OpenTradeFrom(s.PbIdx, s.Dir, Fl2Name(s.Dir), s.Id, Detach(s));
+            // SecondPullback's same-bar outside-bar completion) is NEVER
+            // skipped -- this indicator resolves every open trade tick-by-tick
+            // in real chronological order (CheckOpenTradesTick) once it's open,
+            // live or tick-replay, so there's no lookahead problem that would
+            // justify excluding it (unlike the bar-close-only web backtest this
+            // project also has, which does exclude it for exactly that reason).
+            // It DOES get a different stop -- see OpenTradeFrom's sbIsEb param.
+            OpenTradeFrom(s.PbIdx, s.Dir, Fl2Name(s.Dir), s.Id, Detach(s),
+                          sbIsEb: s.PbIdx == i);
 
             bool keep = !TrendFilterOn || IsCountertrend(s.Dir, s.PbIdx);
             if (ShowTrendMarker && TrendFilterOn)
@@ -1800,6 +1805,11 @@ namespace NinjaTrader.NinjaScript.Indicators
         [NinjaScriptProperty]
         [Display(Name = "Arrow-only mode (no text labels)", Description = "Removes every fL1/fH1/fL2/fH2 text label. f1 shows nothing (it isn't the tradeable signal); f2 shows a plain arrow under (bull) / over (bear) the SB instead, colored by win/loss once resolved.", Order = 1, GroupName = "11. Display mode")]
         public bool ArrowOnlyMode { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.1, 10.0)]
+        [Display(Name = "Stop size when SB == entry bar (x ABR)", Description = "The one genuinely self-referential case: the signal bar IS the trigger bar (SecondPullback's same-bar outside-bar completion), so its own range is an outlier, not a real structural stop reference. Only applies there -- every other outside-bar SB (closed before a later bar triggers entry) keeps the plain 1t stop.", Order = 1, GroupName = "12. SB==EB stop")]
+        public double StopAbrMultiple { get; set; }
 
         #endregion
     }
