@@ -594,17 +594,15 @@ namespace NinjaTrader.NinjaScript.Indicators
             return tRth >= _rthMembershipIter.ActualSessionBegin && tRth <= _rthMembershipIter.ActualSessionEnd;
         }
 
-        // Single tile, current session only -- reverted back from the 4-corner
-        // multi-session version (user call: unusable, one corner tile covered
-        // half the chart over a long session). ALL/RTH/ETH are genuinely all-
-        // inclusive (fL2/fH2 + mDB/mDT combined) so they reconcile with the
-        // trade list in the same tile; MICRO is an additional informational
-        // breakout, not an exclusion.
+        // Single tile, current session only, summary counts only -- no per-trade
+        // rows (user call: just PnL + W/L counts, not the individual trades).
+        // ALL/RTH/ETH are genuinely all-inclusive (fL2/fH2 + mDB/mDT combined);
+        // MICRO is an additional informational breakout, not an exclusion.
         private void DrawStatsTile()
         {
             RemoveDrawObject("EFL2_stats_tile");      // old single-tile tag name
             for (int k = 0; k < 4; k++)
-                RemoveDrawObject("EFL2_stats_tile_" + k);   // leftover 4-corner tags from the reverted version
+                RemoveDrawObject("EFL2_stats_tile_" + k);   // leftover 4-corner tags from an earlier version
 
             if (!ShowSessionStatsTile || allSessions.Count == 0)
                 return;
@@ -616,17 +614,6 @@ namespace NinjaTrader.NinjaScript.Indicators
             AppendBucketSummary(sb, "RTH",   sess.Trades, true,  null);
             AppendBucketSummary(sb, "ETH",   sess.Trades, false, null);
             AppendBucketSummary(sb, "MICRO", sess.Trades, null,  true);
-            foreach (TradeRecord r in sess.Trades)
-            {
-                bool isMicro = r.Type == "mDB" || r.Type == "mDT";
-                sb.AppendFormat("{0}{1:HH:mm:ss} {2,-4} {3}  {4,-4}  E={5} T={6} S={7}  {8}\n",
-                                isMicro ? "* " : "  ", r.Time, r.Type, r.Rth ? "RTH" : "ETH",
-                                r.Win ? "WIN" : "LOSS",
-                                Instrument.MasterInstrument.FormatPrice(r.EntryPx),
-                                Instrument.MasterInstrument.FormatPrice(r.TargetPx),
-                                Instrument.MasterInstrument.FormatPrice(r.StopPx),
-                                r.Pnl.ToString("+$0.00;-$0.00"));
-            }
 
             Draw.TextFixed(this, "EFL2_stats_tile", sb.ToString(), StatsTilePosition,
                            Brushes.White, tileFont,
