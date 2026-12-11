@@ -67,21 +67,24 @@ using NinjaTrader.NinjaScript.DrawingTools;
 // of removed (a micro pattern on a failed setup is itself worth flagging). See
 // HandleFailedSetup() below. Independent of the countertrend filter above.
 
+// Parent namespace, NOT NinjaTrader.NinjaScript.Indicators: NT8's own auto-
+// generated factory-method code (the "#region NinjaScript generated code"
+// block it appends after compiling) splits across THREE sibling namespaces --
+// NinjaTrader.NinjaScript.Indicators, .MarketAnalyzerColumns, .Strategies --
+// each referencing this property's type bare in its own generated method
+// signatures. C#'s enclosing-namespace lookup makes a type declared directly
+// in NinjaTrader.NinjaScript visible, unqualified, from all three of those
+// child namespaces with no `using` needed; a type declared in just
+// .Indicators is only visible to code already inside .Indicators (which is
+// why moving it there from a class-nested enum fixed ONE of the three CS0246
+// "ScalpSizeMode could not be found" errors but not the other two).
+namespace NinjaTrader.NinjaScript
+{
+    public enum ScalpSizeMode { FixedTicks, AbrMultiple }
+}
+
 namespace NinjaTrader.NinjaScript.Indicators
 {
-    // Namespace scope, not nested in the class: NT8's own auto-generated
-    // factory-method code (the "#region NinjaScript generated code" block it
-    // appends after compiling) lives in a DIFFERENT class (Indicator) in this
-    // same namespace, and references this type bare in its generated method
-    // signatures -- a nested type isn't visible there without qualifying it,
-    // which that generated code never does. Confirmed the hard way: this
-    // compiled fine in isolation (this repo's own compile-check script does a
-    // simpler build that doesn't go through NT8's full pipeline) but failed
-    // in NT8 itself with CS0246 "ScalpSizeMode could not be found" at every
-    // line of the generated block. Matches how every other enum in nt8/
-    // (BidAskSharedEnums.cs, EAMarketBreadth.cs, etc.) is declared.
-    public enum ScalpSizeMode { FixedTicks, AbrMultiple }
-
     public class EmaFailedL2V3 : Indicator
     {
         private const int Idle    = 0;
