@@ -78,6 +78,8 @@ namespace NinjaTrader.NinjaScript.Indicators
         private const int Signal2 = 4; // fL2 live, walks forward until price goes above it
         private const int Done    = 5;
 
+        public enum ScalpSizeMode { FixedTicks, AbrMultiple }
+
         // One open scalp simulation per triggered fL2/fH2 (type "fL2"/"fH2") or
         // live-detected micro DB/DT pattern (type "mDB"/"mDT", see CheckLiveMicro).
         // ALL THREE of entry/stop/target require trading 1t THROUGH the nominal
@@ -97,6 +99,10 @@ namespace NinjaTrader.NinjaScript.Indicators
             public bool   Rth;
             public double NomEntry, NomStop, NomTarget;     // display prices
             public double EntryPx, StopPx, TargetPx;        // through-adjusted fill/trigger levels
+            public double ScalpTicksUsed;   // whatever ScalpTicks resolved to AT OPEN TIME (fixed or
+                                             // ABR(AbrPeriod)-derived) -- win $ uses this, not a live
+                                             // re-read of the property, so a later ABR move or a mode
+                                             // switch mid-session can't retroactively change a booked win
             public Setup  Snap;        // only set for fL2/fH2 -- DrawLabel's MarkMicro needs real
                                         // ExtIdx/Fl1TrigIdx/MicroTags, not a bare {Id,Dir} stub; null
                                         // for mDB/mDT (RecolorMicro handles those instead, see below)
@@ -275,7 +281,9 @@ namespace NinjaTrader.NinjaScript.Indicators
                 ShowSessionStatsTile = true;
                 StatsTilePosition    = TextPosition.TopRight;
                 StatsTileFontSize    = 16;
+                ScalpMode            = ScalpSizeMode.FixedTicks;
                 ScalpTicks           = 4;
+                ScalpAbrMultiple     = 1.0;
                 MaxSessionsInTile    = 4;
                 RthTemplateName      = "CME US Index Futures RTH";
                 WinBrush             = Brushes.Lime;
@@ -470,9 +478,10 @@ namespace NinjaTrader.NinjaScript.Indicators
         {
             double oppExt = OppSide(idx, dir);
             double pbExt  = PbSide(idx, dir);
+            double scalpTicks = EffectiveScalpTicks(idx);
             double nomEntry  = oppExt + dir * TickSize;
             double nomStop   = pbExt  - dir * TickSize;
-            double nomTarget = nomEntry + dir * ScalpTicks * TickSize;
+            double nomTarget = nomEntry + dir * scalpTicks * TickSize;
 
             openTrades.Add(new OpenTrade
             {
@@ -482,8 +491,22 @@ namespace NinjaTrader.NinjaScript.Indicators
                 EntryPx  = nomEntry  + dir * TickSize,          // +1t through
                 StopPx   = nomStop   - dir * TickSize,          // +1t through
                 TargetPx = nomTarget + dir * TickSize,          // +1t through
+                ScalpTicksUsed = scalpTicks,
                 ParentSetupId = parentSetupId, MicroPhase = microPhase, MicroLevel = microLevel
             });
+        }
+
+        // ScalpSizeMode.FixedTicks: just ScalpTicks, unchanged. AbrMultiple:
+        // ScalpAbrMultiple * the average High-Low range of the AbrPeriod bars
+        // before idx (the SAME AvgBarRange already used by BreakoutCloseAbr --
+        // "ABR(8)" with the default AbrPeriod=8), converted to a tick count and
+        // rounded to the nearest whole tick (min 1 -- a 0-tick target is nonsensical).
+        private double EffectiveScalpTicks(int idx)
+        {
+            if (ScalpMode == ScalpSizeMode.FixedTicks)
+                return ScalpTicks;
+            double abrTicks = AvgBarRange(idx) * ScalpAbrMultiple / TickSize;
+            return Math.Max(1, Math.Round(abrTicks));
         }
 
         // Shared by both resolution paths: recolors the fL2/fH2 label (lime/red
@@ -507,7 +530,7 @@ namespace NinjaTrader.NinjaScript.Indicators
             double pnl;
             if (win)
             {
-                pnl = ScalpTicks * tickValue;
+                pnl = t.ScalpTicksUsed * tickValue;
             }
             else
             {
@@ -1232,12 +1255,21 @@ namespace NinjaTrader.NinjaScript.Indicators
                     // nothing, not a "pending" black arrow.
                     if (hasOutcome)
                     {
+                        // Draw.ArrowUp/ArrowDown have no size parameter at all --
+                        // confirmed via .NET reflection on the installed NT8
+                        // assemblies, and this project already hit the same wall
+                        // in DtDbScannerV3.cs: triangle/font-glyph/custom
+                        // Draw.Triangle markers were all tried and rejected
+                        // because tick/bar-sized shapes "scale with zoom and bar
+                        // width, so small at one zoom level became huge at
+                        // another." Draw.Dot is their proven fix -- fixed small
+                        // pixel size, zoom-stable, no parameter needed because
+                        // it's already small. Direction is still conveyed by
+                        // position (below the bar = bull, above = bear), same as
+                        // the arrows were.
                         double pad = 3 * TickSize;
                         double y   = PbSide(idx, s.Dir) + (s.Dir > 0 ? -pad : pad);
-                        if (s.Dir > 0)
-                            Draw.ArrowUp(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, outcome);
-                        else
-                            Draw.ArrowDown(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, outcome);
+                        Draw.Dot(this, "EFL2_arrow_" + s.Id, false, CurrentBar - idx, y, outcome);
                     }
                     else
                     {
@@ -1696,21 +1728,30 @@ namespace NinjaTrader.NinjaScript.Indicators
         public int StatsTileFontSize { get; set; }
 
         [NinjaScriptProperty]
+        [Display(Name = "Scalp size mode", Description = "FixedTicks = the tick count below. AbrMultiple = ScalpAbrMultiple x the average High-Low range of the AbrPeriod bars before the SB (same ABR already used by BreakoutCloseAbr -- \"ABR(8)\" with the default AbrPeriod=8), rounded to the nearest tick, min 1.", Order = 4, GroupName = "10. Session stats")]
+        public ScalpSizeMode ScalpMode { get; set; }
+
+        [NinjaScriptProperty]
         [Range(1, 50)]
-        [Display(Name = "Scalp size (ticks)", Description = "Target distance beyond entry. Fill always requires 1t through on entry/stop/target (this project's fill-realism convention, always on -- not a toggle).", Order = 4, GroupName = "10. Session stats")]
+        [Display(Name = "Scalp size (ticks)", Description = "Target distance beyond entry when Scalp size mode = FixedTicks. Fill always requires 1t through on entry/stop/target (this project's fill-realism convention, always on -- not a toggle).", Order = 5, GroupName = "10. Session stats")]
         public int ScalpTicks { get; set; }
 
         [NinjaScriptProperty]
+        [Range(0.1, 10.0)]
+        [Display(Name = "Scalp size (x ABR)", Description = "Target distance beyond entry when Scalp size mode = AbrMultiple, as a multiple of the AbrPeriod-bar average range", Order = 6, GroupName = "10. Session stats")]
+        public double ScalpAbrMultiple { get; set; }
+
+        [NinjaScriptProperty]
         [Range(1, 50)]
-        [Display(Name = "Max sessions shown (separate tiles)", Description = "One tile per session, one per screen corner. Actually capped at 4 in code (NT8's Draw.TextFixed only has 4 corners) -- Range stays wide here so a chart/template saved with an older value doesn't fail to load. Older sessions beyond 4 stay fully logged in memory, just not displayed.", Order = 6, GroupName = "10. Session stats")]
+        [Display(Name = "Max sessions shown (separate tiles)", Description = "One tile per session, one per screen corner. Actually capped at 4 in code (NT8's Draw.TextFixed only has 4 corners) -- Range stays wide here so a chart/template saved with an older value doesn't fail to load. Older sessions beyond 4 stay fully logged in memory, just not displayed.", Order = 7, GroupName = "10. Session stats")]
         public int MaxSessionsInTile { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "RTH template name", Description = "NT8 Trading Hours template used to classify each trade RTH vs ETH (begin/end + holidays/half-days handled by NT8, not hand-rolled here)", Order = 7, GroupName = "10. Session stats")]
+        [Display(Name = "RTH template name", Description = "NT8 Trading Hours template used to classify each trade RTH vs ETH (begin/end + holidays/half-days handled by NT8, not hand-rolled here)", Order = 8, GroupName = "10. Session stats")]
         public string RthTemplateName { get; set; }
 
         [XmlIgnore]
-        [Display(Name = "Win background", Order = 6, GroupName = "10. Session stats")]
+        [Display(Name = "Win background", Order = 9, GroupName = "10. Session stats")]
         public Brush WinBrush { get; set; }
 
         [Browsable(false)]
@@ -1721,7 +1762,7 @@ namespace NinjaTrader.NinjaScript.Indicators
         }
 
         [XmlIgnore]
-        [Display(Name = "Loss background", Order = 7, GroupName = "10. Session stats")]
+        [Display(Name = "Loss background", Order = 10, GroupName = "10. Session stats")]
         public Brush LossBrush { get; set; }
 
         [Browsable(false)]
