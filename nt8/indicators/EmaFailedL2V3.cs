@@ -284,6 +284,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 ScalpMode            = ScalpSizeMode.FixedTicks;
                 ScalpTicks           = 4;
                 ScalpAbrMultiple     = 1.0;
+                StopAbrMultiple      = 1.0;
                 MaxSessionsInTile    = 4;
                 RthTemplateName      = "CME US Index Futures RTH";
                 WinBrush             = Brushes.Lime;
@@ -480,7 +481,22 @@ namespace NinjaTrader.NinjaScript.Indicators
             double pbExt  = PbSide(idx, dir);
             double scalpTicks = EffectiveScalpTicks(idx);
             double nomEntry  = oppExt + dir * TickSize;
-            double nomStop   = pbExt  - dir * TickSize;
+
+            // The anchor bar (idx) can itself be an outside bar relative to the
+            // bar before it (the Pb1/SecondPullback same-bar branches let the SB
+            // equal the trigger bar) -- its own PbSide is then an outlier range,
+            // not a real structural stop reference, so a plain 1t-beyond-it stop
+            // comes out distorted/too wide. Use an ABR-based offset instead in
+            // that case (same "don't let one outlier bar set the scale" idea
+            // AvgBarRange already uses for BreakoutCloseAbr, which is why it
+            // deliberately excludes bar idx itself from its own average).
+            bool anchorIsOutsideBar = idx > 0 && PullbackBar(idx, dir) && Failed(idx, idx - 1, dir);
+            double stopTicks = 1;
+            if (anchorIsOutsideBar)
+            {
+                stopTicks = Math.Max(1, Math.Round(AvgBarRange(idx) * StopAbrMultiple / TickSize));
+            }
+            double nomStop   = pbExt - dir * stopTicks * TickSize;
             double nomTarget = nomEntry + dir * scalpTicks * TickSize;
 
             openTrades.Add(new OpenTrade
@@ -1762,6 +1778,11 @@ namespace NinjaTrader.NinjaScript.Indicators
         [NinjaScriptProperty]
         [Display(Name = "Arrow-only mode (no text labels)", Description = "Removes every fL1/fH1/fL2/fH2 text label. f1 shows nothing (it isn't the tradeable signal); f2 shows a plain arrow under (bull) / over (bear) the SB instead, colored by win/loss once resolved.", Order = 1, GroupName = "11. Display mode")]
         public bool ArrowOnlyMode { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.1, 10.0)]
+        [Display(Name = "Stop size when SB is an outside bar (x ABR)", Description = "When the anchor bar (SB) is itself an outside bar relative to the bar before it, its own range is an outlier, not a real structural stop reference -- the stop offset becomes this multiple of the AbrPeriod-bar average range instead of the usual 1t. Normal (non-outside-bar) anchors are unaffected.", Order = 1, GroupName = "12. Outside-bar stop")]
+        public double StopAbrMultiple { get; set; }
 
         #endregion
     }
