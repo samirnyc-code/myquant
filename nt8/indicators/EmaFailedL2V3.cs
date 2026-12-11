@@ -571,63 +571,43 @@ namespace NinjaTrader.NinjaScript.Indicators
             return tRth >= _rthMembershipIter.ActualSessionBegin && tRth <= _rthMembershipIter.ActualSessionEnd;
         }
 
-        // NT8's Draw.TextFixed only has 4 fixed corner anchors -- there is no
-        // way to stack an arbitrary number of independent floating panels, so
-        // "each session its own tile" caps out at 4 simultaneous ones, one per
-        // corner (MaxSessionsInTile beyond 4 has no effect). StatsTilePosition
-        // is the LIVE session's corner; the other 3 corners auto-fill with
-        // progressively older sessions in a fixed rotation starting from it.
-        // ALL/RTH/ETH are genuinely all-inclusive (fL2/fH2 + mDB/mDT combined)
-        // so they reconcile with the trade list in that same tile; MICRO is an
-        // additional informational breakout, not an exclusion.
-        private static readonly TextPosition[] TileCorners =
-            { TextPosition.TopLeft, TextPosition.TopRight, TextPosition.BottomLeft, TextPosition.BottomRight };
-
+        // Single tile, current session only -- reverted back from the 4-corner
+        // multi-session version (user call: unusable, one corner tile covered
+        // half the chart over a long session). ALL/RTH/ETH are genuinely all-
+        // inclusive (fL2/fH2 + mDB/mDT combined) so they reconcile with the
+        // trade list in the same tile; MICRO is an additional informational
+        // breakout, not an exclusion.
         private void DrawStatsTile()
         {
-            RemoveDrawObject("EFL2_stats_tile");   // old single-tile tag name, pre-multi-corner
+            RemoveDrawObject("EFL2_stats_tile");      // old single-tile tag name
+            for (int k = 0; k < 4; k++)
+                RemoveDrawObject("EFL2_stats_tile_" + k);   // leftover 4-corner tags from the reverted version
 
             if (!ShowSessionStatsTile || allSessions.Count == 0)
-            {
-                for (int k = 0; k < TileCorners.Length; k++)
-                    RemoveDrawObject("EFL2_stats_tile_" + k);
                 return;
-            }
 
-            int start = Array.IndexOf(TileCorners, StatsTilePosition);
-            if (start < 0) start = 0;
-
-            int shown = 0;
-            int maxShow = Math.Min(TileCorners.Length, Math.Max(1, MaxSessionsInTile));
-            for (int si = allSessions.Count - 1; si >= 0 && shown < maxShow; si--, shown++)
+            SessionBucket sess = allSessions[allSessions.Count - 1];
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            sb.AppendFormat("=== {0:yyyy-MM-dd} (live) ===\n", sess.SessionDate);
+            AppendBucketSummary(sb, "ALL",   sess.Trades, null,  null);
+            AppendBucketSummary(sb, "RTH",   sess.Trades, true,  null);
+            AppendBucketSummary(sb, "ETH",   sess.Trades, false, null);
+            AppendBucketSummary(sb, "MICRO", sess.Trades, null,  true);
+            foreach (TradeRecord r in sess.Trades)
             {
-                SessionBucket sess = allSessions[si];
-                bool isLive = si == allSessions.Count - 1;
-                System.Text.StringBuilder sb = new System.Text.StringBuilder();
-                sb.AppendFormat("=== {0:yyyy-MM-dd}{1} ===\n", sess.SessionDate, isLive ? " (live)" : "");
-                AppendBucketSummary(sb, "ALL",   sess.Trades, null,  null);
-                AppendBucketSummary(sb, "RTH",   sess.Trades, true,  null);
-                AppendBucketSummary(sb, "ETH",   sess.Trades, false, null);
-                AppendBucketSummary(sb, "MICRO", sess.Trades, null,  true);
-                foreach (TradeRecord r in sess.Trades)
-                {
-                    bool isMicro = r.Type == "mDB" || r.Type == "mDT";
-                    sb.AppendFormat("{0}{1:HH:mm:ss} {2,-4} {3}  {4,-4}  E={5} T={6} S={7}  {8}\n",
-                                    isMicro ? "* " : "  ", r.Time, r.Type, r.Rth ? "RTH" : "ETH",
-                                    r.Win ? "WIN" : "LOSS",
-                                    Instrument.MasterInstrument.FormatPrice(r.EntryPx),
-                                    Instrument.MasterInstrument.FormatPrice(r.TargetPx),
-                                    Instrument.MasterInstrument.FormatPrice(r.StopPx),
-                                    r.Pnl.ToString("+$0.00;-$0.00"));
-                }
-
-                TextPosition corner = TileCorners[(start + shown) % TileCorners.Length];
-                Draw.TextFixed(this, "EFL2_stats_tile_" + shown, sb.ToString(), corner,
-                               Brushes.White, tileFont,
-                               Brushes.DimGray, new SolidColorBrush(Color.FromArgb(220, 15, 18, 22)), 90);
+                bool isMicro = r.Type == "mDB" || r.Type == "mDT";
+                sb.AppendFormat("{0}{1:HH:mm:ss} {2,-4} {3}  {4,-4}  E={5} T={6} S={7}  {8}\n",
+                                isMicro ? "* " : "  ", r.Time, r.Type, r.Rth ? "RTH" : "ETH",
+                                r.Win ? "WIN" : "LOSS",
+                                Instrument.MasterInstrument.FormatPrice(r.EntryPx),
+                                Instrument.MasterInstrument.FormatPrice(r.TargetPx),
+                                Instrument.MasterInstrument.FormatPrice(r.StopPx),
+                                r.Pnl.ToString("+$0.00;-$0.00"));
             }
-            for (int k = shown; k < TileCorners.Length; k++)
-                RemoveDrawObject("EFL2_stats_tile_" + k);
+
+            Draw.TextFixed(this, "EFL2_stats_tile", sb.ToString(), StatsTilePosition,
+                           Brushes.White, tileFont,
+                           Brushes.DimGray, new SolidColorBrush(Color.FromArgb(220, 15, 18, 22)), 90);
         }
 
         // rthFilter: null = all trades, true = RTH only, false = ETH only.
